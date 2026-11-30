@@ -59,7 +59,7 @@ struct Poll {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
-    user: i32,
+    user: i64,
     session: String,
     action: String,
     catalog: i64,

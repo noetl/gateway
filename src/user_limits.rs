@@ -62,7 +62,7 @@ impl UserLimits {
 
     /// Admit one start of `playbook` by user `user_id` at `now`; playbooks
     /// without limits always pass.
-    pub fn admit_at(&self, user_id: i32, playbook: &str, now: u64) -> Result<(), RateLimited> {
+    pub fn admit_at(&self, user_id: i64, playbook: &str, now: u64) -> Result<(), RateLimited> {
         let Some(l) = self.limits.get(playbook) else {
             return Ok(());
         };
@@ -74,7 +74,7 @@ impl UserLimits {
         limiter.admit(&keys, now).map_err(RateLimited)
     }
 
-    pub fn admit(&self, user_id: i32, playbook: &str) -> Result<(), RateLimited> {
+    pub fn admit(&self, user_id: i64, playbook: &str) -> Result<(), RateLimited> {
         self.admit_at(user_id, playbook, crate::guest::now_secs())
     }
 }

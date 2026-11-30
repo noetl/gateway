@@ -39,7 +39,7 @@ async fn mock_noetl() -> (String, Mock) {
     (format!("http://{addr}"), mock)
 }
 
-fn user(user_id: i32, roles: &[&str]) -> UserContext {
+fn user(user_id: i64, roles: &[&str]) -> UserContext {
     UserContext {
         user_id,
         email: format!("user{user_id}@example.invalid"),

@@ -185,7 +185,7 @@ fn user_execution_route<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
 /// Who started an execution, as recorded when the gateway started it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecutionOwner {
-    pub user_id: i32,
+    pub user_id: i64,
     /// The guest session that started it (`user_id` is then 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_id: Option<String>,

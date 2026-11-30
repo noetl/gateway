@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedSession {
     pub session_token: String,
-    pub user_id: i32,
+    pub user_id: i64,
     pub email: String,
     pub display_name: String,
     pub expires_at: String,
