@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.22.2](https://github.com/noetl/gateway/compare/v3.22.1...v3.22.2) (2026-11-30)
+
+### Bug Fixes
+
+* **auth:** accept 64-bit user_id from server (noetl/server[#546](https://github.com/noetl/gateway/issues/546)) ([befffc2](https://github.com/noetl/gateway/commit/befffc2cd7f3210aea4ed3e62afda0696b52f608)), closes [noetl/server#607](https://github.com/noetl/server/issues/607)
+
 ## [3.22.1](https://github.com/noetl/gateway/compare/v3.22.0...v3.22.1) (2026-11-11)
 
 ### Bug Fixes
