@@ -16,7 +16,7 @@ pub struct NoetlClient {
 
 #[derive(Debug, Clone)]
 pub struct ValidatedSession {
-    pub user_id: i32,
+    pub user_id: i64,
     pub email: String,
     pub display_name: String,
     pub expires_at: String,
@@ -486,7 +486,7 @@ struct AuthSessionValidateResponse {
 
 #[derive(Debug, Deserialize, Clone)]
 struct AuthSessionValidateUser {
-    user_id: i32,
+    user_id: i64,
     email: String,
     display_name: String,
     #[serde(default)]
@@ -502,4 +502,33 @@ pub struct ExecutionResponse {
     pub status: Option<String>,
     pub path: Option<String>,
     pub resource_kind: Option<String>,
+}
+
+#[cfg(test)]
+mod user_id_i64_tests {
+    use super::*;
+    use serde_json::json;
+
+    const ABOVE_I32_MAX: i64 = 2_147_483_648;
+
+    #[test]
+    fn auth_session_validate_user_deserializes_user_id_above_i32_max() {
+        let parsed: AuthSessionValidateResponse = serde_json::from_value(json!({
+            "status": "ok",
+            "valid": true,
+            "expires_at": "2026-11-30 00:00:00+00",
+            "user": {
+                "user_id": ABOVE_I32_MAX,
+                "email": "user546@example.com",
+                "display_name": "User 546",
+                "roles": [],
+                "auth0_id": "auth0|2147483648"
+            }
+        }))
+        .unwrap();
+        assert!(parsed.valid);
+        let user = parsed.user.expect("user payload");
+        assert_eq!(user.user_id, ABOVE_I32_MAX);
+        assert_eq!(user.auth0_id.as_deref(), Some("auth0|2147483648"));
+    }
 }

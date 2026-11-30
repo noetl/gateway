@@ -372,7 +372,7 @@ mod tests {
     use axum::{extract::State as S, routing::post, Extension, Router};
     use std::sync::Mutex;
 
-    fn user(user_id: i32) -> UserContext {
+    fn user(user_id: i64) -> UserContext {
         UserContext {
             user_id,
             email: format!("user{user_id}@example.invalid"),

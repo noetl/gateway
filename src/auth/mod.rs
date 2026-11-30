@@ -320,10 +320,7 @@ async fn validate_session_via_playbook(
     };
 
     // user_id may arrive as a number or a stringified number (Jinja templates).
-    let user_id = user_obj
-        .get("user_id")
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
-        .unwrap_or(0) as i32;
+    let user_id = parse_user_id(user_obj.get("user_id")).unwrap_or(0);
     let email = user_obj
         .get("email")
         .and_then(|v| v.as_str())
@@ -351,6 +348,15 @@ async fn validate_session_via_playbook(
         roles,
         auth0_sub,
     }))
+}
+
+/// Parse `user_id` from a server or playbook user payload.
+///
+/// Accepts a JSON number or a stringified number (Jinja templates). Kept as
+/// `i64` so values above `i32::MAX` from `auth.users.user_id` (BIGSERIAL /
+/// noetl/server#546, #607, server v3.165.4) are not truncated.
+fn parse_user_id(value: Option<&serde_json::Value>) -> Option<i64> {
+    value.and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
 }
 
 /// `auth0_id` from a user payload; blank counts as absent.
@@ -445,7 +451,7 @@ pub struct LoginResponse {
 /// User information
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UserInfo {
-    pub user_id: i32,
+    pub user_id: i64,
     pub email: String,
     pub display_name: String,
     #[serde(default)]
@@ -645,10 +651,8 @@ pub(crate) async fn finish_login(
     let roles = parse_roles(user_obj.get("roles"));
 
     // user_id can be either a number or string (from Jinja2 templates)
-    let user_id = user_obj
-        .get("user_id")
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
-        .ok_or_else(|| AuthError::InternalError("Invalid user_id".to_string()))? as i32;
+    let user_id = parse_user_id(user_obj.get("user_id"))
+        .ok_or_else(|| AuthError::InternalError("Invalid user_id".to_string()))?;
 
     let user = UserInfo {
         user_id,
@@ -859,7 +863,7 @@ fn finish_check_access(
     let allowed = output.get("allowed").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let user = output.get("user").map(|u| UserInfo {
-        user_id: u.get("user_id").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+        user_id: parse_user_id(u.get("user_id")).unwrap_or(0),
         email: u.get("email").and_then(|v| v.as_str()).unwrap_or("unknown").to_string(),
         display_name: u
             .get("display_name")
@@ -968,5 +972,64 @@ pub async fn internal_callback(
             delivered: false,
             message: "No pending request found for this request_id".to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod user_id_i64_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 2^31, one above i32::MAX — the value that used to truncate when
+    /// `user_id` was decoded as i32 (noetl/server#546).
+    const ABOVE_I32_MAX: i64 = 2_147_483_648;
+
+    #[test]
+    fn user_info_deserializes_user_id_above_i32_max() {
+        let user: UserInfo = serde_json::from_value(json!({
+            "user_id": ABOVE_I32_MAX,
+            "email": "user546@example.com",
+            "display_name": "User 546",
+        }))
+        .unwrap();
+        assert_eq!(user.user_id, ABOVE_I32_MAX);
+        assert_eq!(user.email, "user546@example.com");
+        assert_eq!(user.display_name, "User 546");
+        assert!(user.roles.is_empty());
+    }
+
+    #[test]
+    fn parse_user_id_accepts_number_and_string_above_i32_max() {
+        assert_eq!(parse_user_id(Some(&json!(ABOVE_I32_MAX))), Some(ABOVE_I32_MAX));
+        assert_eq!(
+            parse_user_id(Some(&json!(ABOVE_I32_MAX.to_string()))),
+            Some(ABOVE_I32_MAX)
+        );
+        assert_eq!(parse_user_id(Some(&json!(0))), Some(0));
+        assert_eq!(parse_user_id(Some(&json!("not-a-number"))), None);
+        assert_eq!(parse_user_id(None), None);
+    }
+
+    #[test]
+    fn finish_check_access_preserves_user_id_above_i32_max() {
+        let resp = finish_check_access(
+            "travel/playbooks/profile".into(),
+            "execute".into(),
+            &json!({
+                "allowed": true,
+                "user": {
+                    "user_id": ABOVE_I32_MAX,
+                    "email": "user546@example.com",
+                    "display_name": "User 546",
+                    "roles": ["user"]
+                },
+                "message": "ok"
+            }),
+        );
+        assert!(resp.allowed);
+        let user = resp.user.expect("user present when allowed");
+        assert_eq!(user.user_id, ABOVE_I32_MAX);
+        assert_eq!(user.email, "user546@example.com");
+        assert_eq!(user.roles, vec!["user"]);
     }
 }
