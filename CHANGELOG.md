@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.23.0](https://github.com/noetl/gateway/compare/v3.22.2...v3.23.0) (2026-12-05)
+
+### Features
+
+* **ingress:** stripe_signature verify type for Stripe webhooks ([a8f392d](https://github.com/noetl/gateway/commit/a8f392d00fcf0957fa641c1f584cc0931c50dbb8))
+
 ## [3.22.2](https://github.com/noetl/gateway/compare/v3.22.1...v3.22.2) (2026-11-30)
 
 ### Bug Fixes
