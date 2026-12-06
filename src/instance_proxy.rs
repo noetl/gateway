@@ -504,16 +504,283 @@ mod tests {
             total: 10,
             ip_header: None,
         };
-        let gw = serve(routes(InstanceProxy::new(c, "http://127.0.0.1:9").unwrap())).await;
-        assert_eq!(
-            reqwest::Client::new()
-                .post(format!("{gw}/api/instances/register"))
+        // A port that was just free: reserve it, then release it so nothing listens there.
+        let dead = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let gw = serve(routes(InstanceProxy::new(c, &format!("http://{dead}")).unwrap())).await;
+        let r = reqwest::Client::new()
+            .post(format!("{gw}/api/instances/register"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["error"], "upstream_unreachable");
+    }
+
+    /// An upstream whose behavior depends on the instance route; records every path+query hit.
+    async fn scripted() -> (String, Arc<Mutex<Vec<String>>>) {
+        async fn h(State(hits): State<Arc<Mutex<Vec<String>>>>, uri: axum::http::Uri, body: Bytes) -> Response {
+            hits.lock().unwrap().push(uri.to_string());
+            let json_ct = [(CONTENT_TYPE, "application/json")];
+            match uri.path() {
+                "/api/instances/register" => {
+                    (StatusCode::UNAUTHORIZED, json_ct, r#"{"error":"bad_signature"}"#).into_response()
+                }
+                "/api/instances/inbox" => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [("x-internal", "db-host-7")],
+                    format!("panic at secret_internals.rs: {}", "x".repeat(1000)),
+                )
+                    .into_response(),
+                "/api/instances/enroll" => (
+                    StatusCode::FOUND,
+                    [
+                        ("location", "/api/instances/discover"),
+                        ("set-cookie", "sid=upstream; Path=/"),
+                        ("keep-alive", "timeout=5"),
+                        ("proxy-authenticate", "Basic"),
+                        ("x-internal", "db-host-7"),
+                        ("content-type", "application/json"),
+                    ],
+                    r#"{"moved":true}"#,
+                )
+                    .into_response(),
+                // Over the cap with a content-length.
+                "/api/instances/tasks/status" => vec![b'a'; MAX_UPSTREAM_BODY + 1].into_response(),
+                // Over the cap, chunked (no content-length).
+                "/api/instances/tasks/result" => {
+                    let chunks = (0..(MAX_UPSTREAM_BODY / 65536 + 1))
+                        .map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![b'a'; 65536])));
+                    Body::from_stream(futures::stream::iter(chunks)).into_response()
+                }
+                _ => (
+                    StatusCode::OK,
+                    axum::Json(json!({"path": uri.path(), "query": uri.query(), "len": body.len()})),
+                )
+                    .into_response(),
+            }
+        }
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().route("/{*rest}", any(h)).with_state(hits.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn open(per_ip: usize, total: usize) -> InstanceProxyConfig {
+        InstanceProxyConfig {
+            per_ip,
+            total,
+            ip_header: Some(HeaderName::from_static("cf-connecting-ip")),
+        }
+    }
+
+    fn no_redirects() -> reqwest::Client {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn response_headers_dropped_and_redirects_not_followed() {
+        let (up, hits) = scripted().await;
+        let gw = serve(routes(InstanceProxy::new(open(100, 100), &up).unwrap())).await;
+        let r = no_redirects()
+            .post(format!("{gw}/api/instances/enroll"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 302, "3xx relayed, not followed");
+        for h in [
+            "location",
+            "set-cookie",
+            "keep-alive",
+            "proxy-authenticate",
+            "x-internal",
+        ] {
+            assert!(r.headers().get(h).is_none(), "{h} must be dropped");
+        }
+        assert_eq!(r.headers()["content-type"], "application/json");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert_eq!(r.text().await.unwrap(), r#"{"moved":true}"#);
+        assert_eq!(*hits.lock().unwrap(), vec!["/api/instances/enroll".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn query_not_forwarded_and_only_exact_paths_match() {
+        let (up, hits) = scripted().await;
+        let gw = serve(routes(InstanceProxy::new(open(100, 100), &up).unwrap())).await;
+        let http = no_redirects();
+        let r = http
+            .post(format!("{gw}/api/instances/discover?audience=x&debug=1"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["path"], "/api/instances/discover");
+        assert_eq!(v["query"], serde_json::Value::Null);
+        // Sent over a raw socket: an HTTP client would normalize dot segments before sending.
+        for p in [
+            "/api/instances/register/",
+            "/api/instances/tasks%2Fsubmit",
+            "/api/instances/%2e%2e/runtime/instances",
+            "/api/instances/tasks/%2e%2e/register",
+            "/api/instances/tasks/../register",
+            "/api/instances/%2E%2E%2Fruntime%2Finstances",
+            "/api/runtime/instances",
+            "/api/runtime/instances/enrollments",
+        ] {
+            assert_eq!(raw_post_status(&gw, p).await, 404, "{p}");
+        }
+        // Only the one exact-path request reached upstream, and without its query string.
+        assert_eq!(*hits.lock().unwrap(), vec!["/api/instances/discover".to_string()]);
+    }
+
+    /// POST `path` verbatim (no client-side normalization); the response status code.
+    async fn raw_post_status(base: &str, path: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = base.trim_start_matches("http://");
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+             Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        let head = String::from_utf8_lossy(&out);
+        head.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejected_requests_charge_per_ip_but_not_total() {
+        let (up, _) = scripted().await;
+        let gw = serve(routes(InstanceProxy::new(open(3, 2), &up).unwrap())).await;
+        let http = reqwest::Client::new();
+        let call = |route: &'static str, ip: &'static str| {
+            http.post(format!("{gw}/api/instances/{route}"))
+                .header("cf-connecting-ip", ip)
+                .body("{}")
+                .send()
+        };
+        // Junk from one source: the server answers 401 (body passes through unchanged).
+        for _ in 0..3 {
+            let r = call("register", "9.9.9.9").await.unwrap();
+            assert_eq!(r.status(), 401);
+            assert_eq!(r.text().await.unwrap(), r#"{"error":"bad_signature"}"#);
+        }
+        // Its own per-IP bucket is spent ...
+        assert_eq!(call("register", "9.9.9.9").await.unwrap().status(), 429);
+        // ... but the shared total (2) is untouched: two accepted requests still fit.
+        assert_eq!(call("discover", "1.1.1.1").await.unwrap().status(), 200);
+        assert_eq!(call("discover", "2.2.2.2").await.unwrap().status(), 200);
+        // Now the total is exhausted for everyone, checked before forwarding.
+        let r = call("discover", "3.3.3.3").await.unwrap();
+        assert_eq!(r.status(), 429);
+        assert!(r.headers().get("retry-after").is_some());
+    }
+
+    #[tokio::test]
+    async fn upstream_5xx_sanitized_and_oversized_responses_refused() {
+        let (up, _) = scripted().await;
+        let gw = serve(routes(InstanceProxy::new(open(100, 100), &up).unwrap())).await;
+        let http = reqwest::Client::new();
+        let r = http
+            .post(format!("{gw}/api/instances/inbox"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 500);
+        assert!(r.headers().get("x-internal").is_none());
+        assert_eq!(r.text().await.unwrap(), r#"{"error":"upstream_error"}"#);
+        for route in ["tasks/status", "tasks/result"] {
+            let r = http
+                .post(format!("{gw}/api/instances/{route}"))
                 .body("{}")
                 .send()
                 .await
-                .unwrap()
-                .status(),
-            502
+                .unwrap();
+            assert_eq!(r.status(), 502, "{route}");
+            let v: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(v["error"], "upstream_too_large", "{route}");
+        }
+    }
+
+    fn chunked(sizes: &[usize]) -> Body {
+        let chunks: Vec<Result<Bytes, std::io::Error>> =
+            sizes.iter().map(|&n| Ok(Bytes::from(vec![b'a'; n]))).collect();
+        Body::from_stream(futures::stream::iter(chunks))
+    }
+
+    #[tokio::test]
+    async fn chunked_request_body_limit() {
+        let chunk = 64 * 1024;
+        let n = MAX_BODY / chunk;
+        // Exactly 2 MiB without a content-length is accepted.
+        let b = read_body(chunked(&vec![chunk; n])).await.unwrap();
+        assert_eq!(b.len(), MAX_BODY);
+        // One byte more is 413.
+        let mut sizes = vec![chunk; n];
+        sizes.push(1);
+        assert_eq!(read_body(chunked(&sizes)).await.unwrap_err().status(), 413);
+        // A broken stream is 400, not 413.
+        let broken = Body::from_stream(futures::stream::iter(vec![
+            Ok(Bytes::from_static(b"{")),
+            Err(std::io::Error::other("reset")),
+        ]));
+        assert_eq!(read_body(broken).await.unwrap_err().status(), 400);
+    }
+
+    #[test]
+    fn limiter_ip_only_trusts_parseable_addresses() {
+        let h = HeaderName::from_static("cf-connecting-ip");
+        let peer: SocketAddr = "10.0.0.7:5555".parse().unwrap();
+        let with = |v: &str| {
+            let mut m = HeaderMap::new();
+            m.insert(h.clone(), HeaderValue::from_str(v).unwrap());
+            limiter_ip(Some(&h), &m, Some(peer))
+        };
+        assert_eq!(with("203.0.113.9"), "203.0.113.9");
+        assert_eq!(with("2001:DB8:0:0::1"), "2001:db8::1", "canonical form");
+        assert_eq!(
+            with("spoof, 198.51.100.4"),
+            "198.51.100.4",
+            "last entry, as guest::client_ip"
+        );
+        assert_eq!(with("not-an-ip"), "10.0.0.7");
+        assert_eq!(with("1.1.1.1, garbage-123"), "10.0.0.7");
+        assert_eq!(limiter_ip(Some(&h), &HeaderMap::new(), Some(peer)), "10.0.0.7");
+        assert_eq!(limiter_ip(None, &HeaderMap::new(), None), "unknown");
+    }
+
+    #[tokio::test]
+    async fn spoofed_unparsable_header_falls_back_to_peer() {
+        let (up, _) = scripted().await;
+        let gw = serve(routes(InstanceProxy::new(open(1, 100), &up).unwrap())).await;
+        let http = reqwest::Client::new();
+        let call = |ip: &'static str| {
+            http.post(format!("{gw}/api/instances/discover"))
+                .header("cf-connecting-ip", ip)
+                .body("{}")
+                .send()
+        };
+        assert_eq!(call("junk-1").await.unwrap().status(), 200);
+        // A fresh junk string does not get a fresh bucket: it shares the peer's.
+        assert_eq!(call("junk-2").await.unwrap().status(), 429);
+        assert_eq!(
+            call("127.0.0.1").await.unwrap().status(),
+            429,
+            "same bucket as the peer"
         );
     }
 }
