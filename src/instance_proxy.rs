@@ -15,13 +15,22 @@
 //! * **Exactly these eight routes, POST only.** The operator routes
 //!   (`/api/runtime/instances*`: listing, minting enrollment tokens, revoking) are never
 //!   exposed here; they stay behind the server's internal-token gate.
-//! * **Rate-limited** per client IP and in total, per hour (`GATEWAY_INSTANCE_IP_PER_HOUR`,
-//!   default 3600; `GATEWAY_INSTANCE_TOTAL_PER_HOUR`, default 60000), with the same limiter
-//!   and trusted client-IP header (`GATEWAY_CLIENT_IP_HEADER`) as guest sessions. One
-//!   instance heartbeating and long-polling uses about 400 requests an hour.
+//! * **Rate-limited** per client IP and in total, per rolling hour
+//!   (`GATEWAY_INSTANCE_IP_PER_HOUR`, default 3600; `GATEWAY_INSTANCE_TOTAL_PER_HOUR`,
+//!   default 60000), with the same trusted client-IP header (`GATEWAY_CLIENT_IP_HEADER`) as
+//!   guest sessions. One instance heartbeating and long-polling uses about 400 requests an hour.
+//!   - The **per-IP** limit is charged up front, for every request that reaches the handler.
+//!   - The **total** limit is only *checked* up front (an exhausted total refuses with 429
+//!     before anything is forwarded) and is *charged* only once the server has answered with
+//!     a status below 400. Junk, unsigned, unauthenticated or otherwise rejected requests
+//!     (4xx), upstream failures (5xx) and unreachable-upstream errors never use up the shared
+//!     total, so one source cannot lock every instance out by spraying garbage; its own
+//!     per-IP limit bounds it instead. Because the charge happens after the upstream answers,
+//!     concurrent in-flight requests may overshoot the total by at most their number.
 //! * Bodies over 2 MiB are refused (413) before anything is sent (a task result may be 1 MiB,
 //!   plus the envelope). The upstream timeout is 35 s, above the server's 25 s inbox long-poll.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,6 +53,8 @@ use crate::guest::{client_ip, now_secs, Limiter};
 pub const ENABLE_ENV: &str = "GATEWAY_INSTANCE_PROXY";
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(35);
+/// The rate-limit window, as for guest sessions.
+const WINDOW_SECS: u64 = 3600;
 
 /// The instance routes the gateway passes through. Nothing else under `/api/instances`.
 pub const ROUTES: [&str; 8] = [
@@ -106,7 +117,41 @@ pub struct InstanceProxy {
     config: InstanceProxyConfig,
     base_url: String,
     client: reqwest::Client,
+    /// Per-IP limits (charged up front).
     limiter: Mutex<Limiter>,
+    /// Accepted forwards in the current window, for the total limit (see the module doc).
+    total: Mutex<TotalWindow>,
+}
+
+/// The `inst:all` rolling-window counter; unlike `guest::Limiter` it is checked and
+/// charged separately.
+#[derive(Default)]
+struct TotalWindow {
+    hits: VecDeque<u64>,
+}
+
+impl TotalWindow {
+    fn prune(&mut self, now: u64) {
+        while self.hits.front().is_some_and(|&t| t + WINDOW_SECS <= now) {
+            self.hits.pop_front();
+        }
+    }
+
+    /// `Err(seconds until a slot frees)` when `limit` is already reached. Charges nothing.
+    fn check(&mut self, limit: usize, now: u64) -> Result<(), u64> {
+        self.prune(now);
+        if self.hits.len() >= limit {
+            // limit 0 refuses everything; wait a full window.
+            let oldest = self.hits.front().copied().unwrap_or(now);
+            return Err((oldest + WINDOW_SECS).saturating_sub(now).max(1));
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, now: u64) {
+        self.prune(now);
+        self.hits.push_back(now);
+    }
 }
 
 impl InstanceProxy {
@@ -120,15 +165,26 @@ impl InstanceProxy {
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
             limiter: Mutex::new(Limiter::default()),
+            total: Mutex::new(TotalWindow::default()),
         }))
     }
 
+    /// Up front: the total must not already be exhausted (checked, not charged); then the
+    /// per-IP limit is charged.
     fn admit(&self, ip: &str, now: u64) -> Result<(), u64> {
-        let keys = [
-            (format!("inst:ip:{ip}"), self.config.per_ip),
-            ("inst:all".to_string(), self.config.total),
-        ];
+        self.total
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check(self.config.total, now)?;
+        let keys = [(format!("inst:ip:{ip}"), self.config.per_ip)];
         self.limiter.lock().unwrap_or_else(|e| e.into_inner()).admit(&keys, now)
+    }
+
+    /// After the upstream answered: charge the total only for accepted (< 400) requests.
+    fn settle(&self, status: StatusCode, now: u64) {
+        if status.as_u16() < 400 {
+            self.total.lock().unwrap_or_else(|e| e.into_inner()).record(now);
+        }
     }
 }
 
@@ -194,6 +250,7 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
         }
     };
     let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    s.settle(status, now_secs());
     let mut out = Response::builder().status(status).header(CACHE_CONTROL, "no-store");
     if let Some(v) = res
         .headers()
