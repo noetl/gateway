@@ -38,7 +38,9 @@
 //!   body must arrive within 15 s (else 408 `request_timeout`); other read failures are 400
 //!   `bad_request_body`. The upstream timeout is 35 s, above the server's 25 s inbox long-poll.
 //! * Upstream responses over 4 MiB are not relayed (502 `upstream_too_large`); the body is
-//!   streamed with a hard cap, never buffered unbounded.
+//!   streamed with a hard cap, never buffered unbounded. Upstream 5xx bodies never reach the
+//!   public: the status passes through with a generic `{"error":"upstream_error"}` (a short
+//!   body prefix is logged). 2xx and 4xx bodies pass through unchanged.
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
@@ -318,6 +320,12 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
         Ok(b) => b,
         Err(r) => return r,
     };
+    if status.is_server_error() {
+        // Never relay server internals to the public; log a short prefix, no headers.
+        let prefix: String = String::from_utf8_lossy(&b).chars().take(200).collect();
+        tracing::warn!(route, status = status.as_u16(), body_prefix = %prefix, "instance proxy: upstream error");
+        return json_err(status, "upstream_error");
+    }
     out.body(Body::from(b))
         .unwrap_or_else(|_| json_err(StatusCode::BAD_GATEWAY, "bad_upstream_response"))
 }
