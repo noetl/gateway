@@ -46,7 +46,9 @@
 //! * Upstream responses over 4 MiB are not relayed (502 `upstream_too_large`); the body is
 //!   streamed with a hard cap, never buffered unbounded. Upstream 5xx bodies never reach the
 //!   public: the status passes through with a generic `{"error":"upstream_error"}` (a short
-//!   body prefix is logged). 2xx and 4xx bodies pass through unchanged.
+//!   body prefix is logged). 2xx and 4xx bodies pass through unchanged. Of the upstream
+//!   headers only `content-type` is relayed; the gateway adds `cache-control: no-store` and
+//!   `x-content-type-options: nosniff`.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -57,7 +59,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{ConnectInfo, Request, State},
     http::{
-        header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER},
+        header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS},
         HeaderMap, HeaderName, HeaderValue, StatusCode,
     },
     response::{IntoResponse, Response},
@@ -426,7 +428,10 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
         }
     };
     let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut out = Response::builder().status(status).header(CACHE_CONTROL, "no-store");
+    let mut out = Response::builder()
+        .status(status)
+        .header(CACHE_CONTROL, "no-store")
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff");
     if let Some(v) = res
         .headers()
         .get(CONTENT_TYPE.as_str())
@@ -736,6 +741,20 @@ mod tests {
         }
         assert_eq!(r.headers()["content-type"], "application/json");
         assert_eq!(r.headers()["cache-control"], "no-store");
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        // Exactly the gateway's own allowlist (plus what hyper adds for framing).
+        let mut names: Vec<&str> = r.headers().keys().map(|k| k.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "cache-control",
+                "content-length",
+                "content-type",
+                "date",
+                "x-content-type-options"
+            ]
+        );
         assert_eq!(r.text().await.unwrap(), r#"{"moved":true}"#);
         assert_eq!(*hits.lock().unwrap(), vec!["/api/instances/enroll".to_string()]);
     }
