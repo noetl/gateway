@@ -21,9 +21,22 @@
 //!   guest sessions. One instance heartbeating and long-polling uses about 400 requests an hour.
 //!   - The **per-IP** limit is charged up front, for every request that reaches the handler.
 //!     IPv4 addresses are keyed by the full address, IPv6 by their /64 prefix (one site or
-//!     host usually owns a whole /64, so rotating through it buys no fresh buckets). At most
-//!     20 000 keys are tracked; expired keys are pruned at most once per 30 s, and when the
-//!     table is still full a request from a new key is refused (429).
+//!     host usually owns a whole /64, so rotating through it buys no fresh buckets).
+//!   - Each key holds fixed-size state (about 260 bytes): 61 one-minute sub-window counters in
+//!     a ring, so memory does not grow with the limit. A request is admitted if the sum over
+//!     the current minute and the 60 before it is below the limit. That span always covers the
+//!     last full hour, so no key is ever admitted more than the limit within any 60 minutes.
+//!     The approximation is conservative by at most one sub-window: a hit keeps counting for
+//!     between 60 and 61 minutes. `Retry-After` is the time until the oldest counted minute
+//!     leaves the span.
+//!   - At most 20 000 keys are tracked. Idle keys (nothing counted any more) are swept at
+//!     most once per 30 s. If the table is still full, a new key is **not** refused: the
+//!     least-recently-seen tenth of the keys is evicted (at most once per 30 s; in between,
+//!     the single least-recently-seen key). An attacker churning through keys therefore
+//!     cannot lock new instances out, and an evicted key only loses its own count, which the
+//!     total limit still backstops.
+//!   - All limiter time is monotonic (seconds since the proxy started), so wall-clock steps
+//!     cannot stall sweeps or stretch windows.
 //!   - The **total** limit is *reserved* up front, atomically: a request is admitted only if
 //!     completed plus in-flight requests are below the total (else 429 before anything is
 //!     forwarded), so the total can never be exceeded, even under concurrency. The
@@ -53,7 +66,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::{Body, Bytes},
@@ -69,7 +82,7 @@ use axum::{
 use futures::StreamExt;
 use serde_json::json;
 
-use crate::guest::{client_ip, now_secs};
+use crate::guest::client_ip;
 
 pub const ENABLE_ENV: &str = "GATEWAY_INSTANCE_PROXY";
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -82,8 +95,15 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WINDOW_SECS: u64 = 3600;
 /// Hard cap on per-IP limiter keys tracked at once.
 const MAX_IP_KEYS: usize = 20_000;
-/// Expired per-IP keys are swept at most this often.
+/// Idle per-IP keys are swept (and a tenth of a full table evicted) at most this often.
 const PRUNE_EVERY_SECS: u64 = 30;
+/// Length of one per-IP sub-window.
+const SUB_SECS: u64 = 60;
+/// Per-IP sub-windows summed: the current one plus the 60 before it, so the summed span always
+/// covers the last full `WINDOW_SECS` (see the module doc).
+const SUBS: u64 = WINDOW_SECS / SUB_SECS + 1;
+/// When the key table is full, this fraction (1/n) of it is evicted at once.
+const EVICT_DIVISOR: usize = 10;
 
 /// The instance routes the gateway passes through. Nothing else under `/api/instances`.
 pub const ROUTES: [&str; 8] = [
@@ -152,6 +172,8 @@ pub struct InstanceProxy {
     total: Mutex<TotalWindow>,
     /// Deadline for receiving the whole request body (`BODY_READ_TIMEOUT` by default).
     body_read_timeout: Duration,
+    /// Origin of the monotonic limiter clock (see [`InstanceProxy::now`]).
+    epoch: Instant,
 }
 
 /// The `inst:all` rolling-window counter. A slot is *reserved* at admission (in-flight
@@ -199,58 +221,142 @@ impl TotalWindow {
     }
 }
 
-/// Per-IP rolling-window counters with a bounded key table (see the module doc).
+/// One per-IP key: a ring of `SUBS` sub-window counters (fixed size, see the module doc).
+struct IpState {
+    /// Admitted requests per sub-window, indexed by `sub-window number % SUBS`.
+    counts: [u32; SUBS as usize],
+    /// The newest sub-window number the ring has been advanced to.
+    head: u64,
+    /// When this key last made a request, for least-recently-seen eviction.
+    last_seen: u64,
+}
+
+impl IpState {
+    fn new(now: u64) -> Self {
+        Self {
+            counts: [0; SUBS as usize],
+            head: now / SUB_SECS,
+            last_seen: now,
+        }
+    }
+
+    fn slot(sub: u64) -> usize {
+        (sub % SUBS) as usize
+    }
+
+    /// Move the ring to `now`'s sub-window, zeroing the sub-windows that left the span.
+    fn advance(&mut self, now: u64) {
+        let sub = now / SUB_SECS;
+        if sub <= self.head {
+            return;
+        }
+        if sub - self.head >= SUBS {
+            self.counts = [0; SUBS as usize];
+        } else {
+            for s in self.head + 1..=sub {
+                self.counts[Self::slot(s)] = 0;
+            }
+        }
+        self.head = sub;
+    }
+
+    /// Admitted requests within the span (call [`IpState::advance`] first).
+    fn sum(&self) -> u64 {
+        self.counts.iter().map(|&c| u64::from(c)).sum()
+    }
+
+    /// Seconds until the oldest non-empty sub-window leaves the span.
+    fn retry_after(&self, now: u64) -> u64 {
+        let first = self.head.saturating_sub(SUBS - 1);
+        let oldest = (first..=self.head)
+            .find(|&s| self.counts[Self::slot(s)] > 0)
+            .unwrap_or(self.head);
+        ((oldest + SUBS) * SUB_SECS).saturating_sub(now).max(1)
+    }
+
+    /// Nothing counted any more: every sub-window it touched has left the span.
+    fn is_idle(&self, now: u64) -> bool {
+        now / SUB_SECS >= self.head + SUBS
+    }
+}
+
+/// Per-IP sub-window counters with a bounded key table (see the module doc).
 struct IpWindow {
-    hits: HashMap<String, VecDeque<u64>>,
+    keys: HashMap<String, IpState>,
     max_keys: usize,
-    /// When expired keys were last swept (`None`: never).
+    /// When idle keys were last swept (`None`: never).
     last_prune: Option<u64>,
+    /// When a tenth of a full table was last evicted (`None`: never).
+    last_bulk_evict: Option<u64>,
+}
+
+fn due(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|t| now >= t + PRUNE_EVERY_SECS)
 }
 
 impl IpWindow {
     fn new(max_keys: usize) -> Self {
         Self {
-            hits: HashMap::new(),
+            keys: HashMap::new(),
             max_keys,
             last_prune: None,
+            last_bulk_evict: None,
         }
     }
 
-    fn prune_queue(q: &mut VecDeque<u64>, now: u64) {
-        while q.front().is_some_and(|&t| t + WINDOW_SECS <= now) {
-            q.pop_front();
-        }
-    }
-
-    /// Charge one hit to `key`, or `Err(seconds to wait)`.
-    fn admit(&mut self, key: &str, limit: usize, now: u64) -> Result<(), u64> {
-        // Amortized sweep: at most once per PRUNE_EVERY_SECS, never per request.
-        if self.last_prune.is_none_or(|t| now >= t + PRUNE_EVERY_SECS) {
-            self.hits.retain(|_, q| {
-                Self::prune_queue(q, now);
-                !q.is_empty()
-            });
+    /// Drop idle keys, at most once per `PRUNE_EVERY_SECS` (one bounded pass over the table).
+    fn sweep(&mut self, now: u64) {
+        if due(self.last_prune, now) {
+            self.keys.retain(|_, s| !s.is_idle(now));
             self.last_prune = Some(now);
         }
-        if let Some(q) = self.hits.get_mut(key) {
-            Self::prune_queue(q, now);
-            if q.len() >= limit {
-                // limit 0 refuses everything; wait a full window.
-                let oldest = q.front().copied().unwrap_or(now);
-                return Err((oldest + WINDOW_SECS).saturating_sub(now).max(1));
-            }
-            q.push_back(now);
-            return Ok(());
+    }
+
+    /// Make room for one new key when the table is full: evict the least-recently-seen tenth
+    /// (at most once per `PRUNE_EVERY_SECS`), otherwise the single least-recently-seen key.
+    fn make_room(&mut self, now: u64) {
+        if self.keys.len() < self.max_keys {
+            return;
         }
+        let victims: Vec<String> = if due(self.last_bulk_evict, now) {
+            self.last_bulk_evict = Some(now);
+            let mut by_age: Vec<(u64, &String)> = self.keys.iter().map(|(k, s)| (s.last_seen, k)).collect();
+            let n = (self.max_keys / EVICT_DIVISOR).clamp(1, by_age.len());
+            by_age.select_nth_unstable_by_key(n - 1, |e| e.0);
+            by_age[..n].iter().map(|(_, k)| (*k).clone()).collect()
+        } else {
+            self.keys
+                .iter()
+                .min_by_key(|(_, s)| s.last_seen)
+                .map(|(k, _)| k.clone())
+                .into_iter()
+                .collect()
+        };
+        for k in victims {
+            self.keys.remove(&k);
+        }
+    }
+
+    /// Charge one hit to `key`, or `Err(seconds to wait)`. A new key is always tracked
+    /// (evicting others if the table is full); only its own count can refuse it.
+    fn admit(&mut self, key: &str, limit: usize, now: u64) -> Result<(), u64> {
         if limit == 0 {
+            // Refuses everything; nothing worth storing.
             return Err(WINDOW_SECS);
         }
-        if self.hits.len() >= self.max_keys {
-            // Full even after the last sweep: refuse new keys until the next one.
-            let next = self.last_prune.map_or(now, |t| t + PRUNE_EVERY_SECS);
-            return Err(next.saturating_sub(now).max(1));
+        self.sweep(now);
+        if !self.keys.contains_key(key) {
+            self.make_room(now);
+            self.keys.insert(key.to_string(), IpState::new(now));
         }
-        self.hits.insert(key.to_string(), VecDeque::from([now]));
+        let st = self.keys.get_mut(key).expect("just ensured");
+        st.last_seen = now;
+        st.advance(now);
+        if st.sum() >= limit as u64 {
+            return Err(st.retry_after(now));
+        }
+        let c = &mut st.counts[IpState::slot(st.head)];
+        *c = c.saturating_add(1);
         Ok(())
     }
 }
@@ -297,7 +403,13 @@ impl InstanceProxy {
             per_ip: Mutex::new(IpWindow::new(MAX_IP_KEYS)),
             total: Mutex::new(TotalWindow::default()),
             body_read_timeout: BODY_READ_TIMEOUT,
+            epoch: Instant::now(),
         }))
+    }
+
+    /// Monotonic limiter time: whole seconds since the proxy was created.
+    fn now(&self) -> u64 {
+        self.epoch.elapsed().as_secs()
     }
 
     /// Up front: reserve a total slot (refused when completed + in-flight already reach the
@@ -399,7 +511,7 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let (parts, body) = req.into_parts();
     let ip = limiter_ip(s.config.ip_header.as_ref(), &parts.headers, peer);
-    let reservation = match s.admit(&ip, now_secs()) {
+    let reservation = match s.admit(&ip, s.now()) {
         Ok(r) => r,
         Err(wait) => {
             let mut r = json_err(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
@@ -454,7 +566,7 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
             // Charge the total only for an accepted (< 400) answer that is being relayed;
             // every other path drops the reservation, which releases it.
             if status.as_u16() < 400 {
-                reservation.commit(now_secs());
+                reservation.commit(s.now());
             }
             r
         }
@@ -1099,45 +1211,111 @@ mod tests {
     }
 
     #[test]
-    fn ip_window_caps_keys_and_prunes_at_most_every_30s() {
-        let mut w = IpWindow::new(2);
-        assert!(w.admit("a", 5, 0).is_ok());
-        assert!(w.admit("b", 5, 0).is_ok());
-        // Full: a new key is refused (until the next sweep), known keys still count.
-        assert_eq!(w.admit("c", 5, 1), Err(PRUNE_EVERY_SECS - 1));
-        assert!(w.admit("a", 5, 1).is_ok());
-        assert_eq!(w.hits.len(), 2, "refused keys are not stored");
-        // A sweep after "a" and "b" expired frees the table.
-        let t = WINDOW_SECS + 1;
-        assert!(w.admit("c", 5, t).is_ok());
-        assert_eq!(w.hits.len(), 1);
-        assert!(w.admit("d", 5, t).is_ok());
-        // Both expire at t + WINDOW_SECS. A sweep runs just before that (and the new key is
-        // refused, the table being full) ...
-        let t2 = t + WINDOW_SECS - 1;
-        assert!(w.admit("x", 5, t2).is_err());
-        assert_eq!(w.last_prune, Some(t2));
-        // ... so right after they expire no sweep is due yet: still full for new keys.
-        let t3 = t2 + 5;
-        assert!(w.admit("e", 5, t3).is_err());
-        assert_eq!(w.hits.len(), 2, "no sweep within 30 s of the last one");
-        // Once the sweep is due, the expired keys go and the new key fits.
-        let t4 = t2 + PRUNE_EVERY_SECS;
-        assert!(w.admit("e", 5, t4).is_ok());
-        assert_eq!(w.hits.len(), 1);
-        // limit 0 refuses without storing anything.
-        assert_eq!(w.admit("z", 0, t4), Err(WINDOW_SECS));
-        assert_eq!(w.hits.len(), 1);
+    fn full_ip_table_evicts_least_recently_seen_instead_of_refusing() {
+        let mut w = IpWindow::new(20);
+        for i in 0..20u64 {
+            assert!(w.admit(&format!("k{i}"), 5, i).is_ok());
+        }
+        assert!(w.admit("k0", 5, 25).is_ok(), "k0 is now the most recently seen");
+        // Full: the new key is admitted; the least-recently-seen tenth (k1, k2) goes.
+        assert!(w.admit("new1", 5, 26).is_ok());
+        assert_eq!(w.keys.len(), 19);
+        assert!(!w.keys.contains_key("k1") && !w.keys.contains_key("k2"));
+        assert!(w.keys.contains_key("k0") && w.keys.contains_key("k3"));
+        assert!(w.admit("new2", 5, 27).is_ok(), "room left by the bulk eviction");
+        assert_eq!(w.keys.len(), 20);
+        // Full again within 30 s of the bulk eviction: only the single oldest (k3) goes.
+        assert!(w.admit("new3", 5, 28).is_ok());
+        assert_eq!(w.keys.len(), 20);
+        assert!(!w.keys.contains_key("k3") && w.keys.contains_key("k4"));
+        // 30 s later another bulk eviction is due (k4, k5).
+        assert!(w.admit("new4", 5, 26 + PRUNE_EVERY_SECS).is_ok());
+        assert_eq!(w.keys.len(), 19);
+        assert!(!w.keys.contains_key("k4") && !w.keys.contains_key("k5"));
+        // Known keys keep their counts; limit 0 refuses without storing anything.
+        assert_eq!(w.admit("z", 0, 60), Err(WINDOW_SECS));
+        assert!(!w.keys.contains_key("z"));
     }
 
     #[test]
-    fn ip_window_limits_per_key() {
+    fn ip_window_sweeps_idle_keys_at_most_every_30s() {
+        let mut w = IpWindow::new(100);
+        assert!(w.admit("a", 5, 0).is_ok());
+        assert!(w.admit("b", 5, 10 * SUB_SECS).is_ok());
+        // "a" (sub-window 0) is idle once sub-window SUBS begins; "b" still counts.
+        let t = SUBS * SUB_SECS;
+        assert!(w.admit("c", 5, t).is_ok());
+        assert!(!w.keys.contains_key("a") && w.keys.contains_key("b"));
+        // "b" goes idle at sub-window 10 + SUBS; the next due sweep drops it.
+        let t2 = (10 + SUBS) * SUB_SECS;
+        assert!(w.admit("c", 5, t2).is_ok());
+        assert_eq!(w.last_prune, Some(t2));
+        assert!(!w.keys.contains_key("b"));
+        assert!(w.admit("d", 5, t2 + 5).is_ok());
+        assert_eq!(w.last_prune, Some(t2), "no sweep within 30 s");
+    }
+
+    #[test]
+    fn ip_window_ring_limits_per_key_and_rolls_over() {
         let mut w = IpWindow::new(MAX_IP_KEYS);
-        assert!(w.admit("a", 2, 10).is_ok());
-        assert!(w.admit("a", 2, 20).is_ok());
-        assert_eq!(w.admit("a", 2, 30), Err(WINDOW_SECS - 20));
-        assert!(w.admit("b", 2, 30).is_ok());
-        assert!(w.admit("a", 2, 10 + WINDOW_SECS).is_ok(), "oldest hit expired");
+        assert!(w.admit("a", 2, 10).is_ok()); // sub-window 0
+        assert!(w.admit("a", 2, 130).is_ok()); // sub-window 2
+                                               // Full: retry once sub-window 0 leaves the span (SUBS sub-windows later).
+        assert_eq!(w.admit("a", 2, 140), Err(SUBS * SUB_SECS - 140));
+        assert!(w.admit("b", 2, 140).is_ok(), "other keys are not affected");
+        assert_eq!(w.admit("a", 2, SUBS * SUB_SECS - 1), Err(1));
+        // Sub-window 0 rolled out; sub-window 2 still counts.
+        assert!(w.admit("a", 2, SUBS * SUB_SECS).is_ok());
+        assert_eq!(w.admit("a", 2, SUBS * SUB_SECS), Err(2 * SUB_SECS));
+        // After a gap longer than the ring, everything is gone.
+        let later = 10 * WINDOW_SECS;
+        assert!(w.admit("a", 2, later).is_ok());
+        assert!(w.admit("a", 2, later).is_ok());
+        assert!(w.admit("a", 2, later).is_err());
+        assert!(std::mem::size_of::<IpState>() <= 300, "fixed size per key");
+    }
+
+    /// The ring never admits more than the limit within any 60 minutes, and is conservative
+    /// by at most one sub-window: over a long run it still admits the limit about once per
+    /// 61 minutes.
+    #[test]
+    fn ip_window_ring_never_exceeds_the_limit_in_any_hour() {
+        const LIMIT: usize = 7;
+        let mut w = IpWindow::new(10);
+        let mut admitted = Vec::new();
+        let end = 10 * WINDOW_SECS;
+        for t in (0..end).step_by(13) {
+            if w.admit("a", LIMIT, t).is_ok() {
+                admitted.push(t);
+            }
+        }
+        for (i, &t) in admitted.iter().enumerate() {
+            let in_hour = admitted[i..].iter().take_while(|&&u| u < t + WINDOW_SECS).count();
+            assert!(in_hour <= LIMIT, "{in_hour} admitted in the hour from {t}");
+        }
+        let periods = end / (SUBS * SUB_SECS);
+        assert!(admitted.len() >= LIMIT * periods as usize, "{}", admitted.len());
+    }
+
+    #[tokio::test]
+    async fn full_ip_table_still_admits_a_new_address() {
+        let (up, _) = scripted().await;
+        let mut proxy = InstanceProxy::new(open(100, 100), &up).unwrap();
+        Arc::get_mut(&mut proxy).unwrap().per_ip = Mutex::new(IpWindow::new(2));
+        let gw = serve(routes(proxy.clone())).await;
+        let http = reqwest::Client::new();
+        for ip in ["1.1.1.1", "2.2.2.2", "3.3.3.3"] {
+            let r = http
+                .post(format!("{gw}/api/instances/discover"))
+                .header("cf-connecting-ip", ip)
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "{ip}");
+        }
+        let w = proxy.per_ip.lock().unwrap();
+        assert!(w.keys.contains_key("3.3.3.3") && w.keys.len() <= 2);
     }
 
     #[tokio::test]
