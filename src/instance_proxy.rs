@@ -20,13 +20,15 @@
 //!   default 60000), with the same trusted client-IP header (`GATEWAY_CLIENT_IP_HEADER`) as
 //!   guest sessions. One instance heartbeating and long-polling uses about 400 requests an hour.
 //!   - The **per-IP** limit is charged up front, for every request that reaches the handler.
-//!   - The **total** limit is only *checked* up front (an exhausted total refuses with 429
-//!     before anything is forwarded) and is *charged* only once the server has answered with
-//!     a status below 400. Junk, unsigned, unauthenticated or otherwise rejected requests
-//!     (4xx), upstream failures (5xx) and unreachable-upstream errors never use up the shared
-//!     total, so one source cannot lock every instance out by spraying garbage; its own
-//!     per-IP limit bounds it instead. Because the charge happens after the upstream answers,
-//!     concurrent in-flight requests may overshoot the total by at most their number.
+//!   - The **total** limit is *reserved* up front, atomically: a request is admitted only if
+//!     completed plus in-flight requests are below the total (else 429 before anything is
+//!     forwarded), so the total can never be exceeded, even under concurrency. The
+//!     reservation is *committed* (charged) only when the server answered with a status
+//!     below 400 and that answer is relayed; otherwise it is released. Junk, unsigned,
+//!     unauthenticated or otherwise rejected requests (4xx), upstream failures (5xx),
+//!     unreachable or oversized upstream responses and cancelled requests never use up the
+//!     shared total, so one source cannot lock every instance out by spraying garbage; its own
+//!     per-IP limit bounds it instead.
 //!   - **Client IP.** With `GATEWAY_CLIENT_IP_HEADER` set, the gateway must only be
 //!     reachable through a trusted proxy that sets or overwrites that header; otherwise a
 //!     client picks its own per-IP bucket. The value (last list entry, as for guest sessions)
@@ -140,11 +142,15 @@ pub struct InstanceProxy {
     total: Mutex<TotalWindow>,
 }
 
-/// The `inst:all` rolling-window counter; unlike `guest::Limiter` it is checked and
-/// charged separately.
+/// The `inst:all` rolling-window counter. A slot is *reserved* at admission (in-flight
+/// reservations count against the limit, so the total can never be exceeded) and later either
+/// *committed* (charged, timestamped) or *released* (no charge).
 #[derive(Default)]
 struct TotalWindow {
+    /// Commit timestamps within the window.
     hits: VecDeque<u64>,
+    /// Reserved, not yet committed or released.
+    in_flight: usize,
 }
 
 impl TotalWindow {
@@ -154,20 +160,52 @@ impl TotalWindow {
         }
     }
 
-    /// `Err(seconds until a slot frees)` when `limit` is already reached. Charges nothing.
-    fn check(&mut self, limit: usize, now: u64) -> Result<(), u64> {
+    /// Reserve one slot if `completed + in_flight < limit`, else `Err(seconds to wait)`.
+    fn reserve(&mut self, limit: usize, now: u64) -> Result<(), u64> {
         self.prune(now);
-        if self.hits.len() >= limit {
-            // limit 0 refuses everything; wait a full window.
-            let oldest = self.hits.front().copied().unwrap_or(now);
-            return Err((oldest + WINDOW_SECS).saturating_sub(now).max(1));
+        if self.hits.len() + self.in_flight >= limit {
+            if self.hits.len() >= limit {
+                // Full of committed hits (or limit 0): wait for the oldest to expire.
+                let oldest = self.hits.front().copied().unwrap_or(now);
+                return Err((oldest + WINDOW_SECS).saturating_sub(now).max(1));
+            }
+            // Only in-flight requests are in the way; they settle within seconds.
+            return Err(1);
         }
+        self.in_flight += 1;
         Ok(())
     }
 
-    fn record(&mut self, now: u64) {
+    fn release(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    fn commit(&mut self, now: u64) {
+        self.release();
         self.prune(now);
         self.hits.push_back(now);
+    }
+}
+
+/// A reserved total slot. Dropped without [`TotalReservation::commit`] (rejected, failed or
+/// cancelled request), it is released without charging the total.
+struct TotalReservation<'a> {
+    total: &'a Mutex<TotalWindow>,
+    committed: bool,
+}
+
+impl TotalReservation<'_> {
+    fn commit(mut self, now: u64) {
+        self.committed = true;
+        self.total.lock().unwrap_or_else(|e| e.into_inner()).commit(now);
+    }
+}
+
+impl Drop for TotalReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.total.lock().unwrap_or_else(|e| e.into_inner()).release();
+        }
     }
 }
 
@@ -193,22 +231,23 @@ impl InstanceProxy {
         }))
     }
 
-    /// Up front: the total must not already be exhausted (checked, not charged); then the
-    /// per-IP limit is charged.
-    fn admit(&self, ip: &str, now: u64) -> Result<(), u64> {
+    /// Up front: reserve a total slot (refused when completed + in-flight already reach the
+    /// total); then charge the per-IP limit. A per-IP refusal releases the reservation.
+    fn admit(&self, ip: &str, now: u64) -> Result<TotalReservation<'_>, u64> {
         self.total
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .check(self.config.total, now)?;
+            .reserve(self.config.total, now)?;
+        let reservation = TotalReservation {
+            total: &self.total,
+            committed: false,
+        };
         let keys = [(format!("inst:ip:{ip}"), self.config.per_ip)];
-        self.limiter.lock().unwrap_or_else(|e| e.into_inner()).admit(&keys, now)
-    }
-
-    /// After the upstream answered: charge the total only for accepted (< 400) requests.
-    fn settle(&self, status: StatusCode, now: u64) {
-        if status.as_u16() < 400 {
-            self.total.lock().unwrap_or_else(|e| e.into_inner()).record(now);
-        }
+        self.limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(&keys, now)?;
+        Ok(reservation)
     }
 }
 
@@ -281,13 +320,16 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let (parts, body) = req.into_parts();
     let ip = limiter_ip(s.config.ip_header.as_ref(), &parts.headers, peer);
-    if let Err(wait) = s.admit(&ip, now_secs()) {
-        let mut r = json_err(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
-        if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
-            r.headers_mut().insert(RETRY_AFTER, v);
+    let reservation = match s.admit(&ip, now_secs()) {
+        Ok(r) => r,
+        Err(wait) => {
+            let mut r = json_err(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+            if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+                r.headers_mut().insert(RETRY_AFTER, v);
+            }
+            return r;
         }
-        return r;
-    }
+    };
     let body = match read_body(body).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -307,7 +349,6 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
         }
     };
     let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    s.settle(status, now_secs());
     let mut out = Response::builder().status(status).header(CACHE_CONTROL, "no-store");
     if let Some(v) = res
         .headers()
@@ -326,8 +367,17 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
         tracing::warn!(route, status = status.as_u16(), body_prefix = %prefix, "instance proxy: upstream error");
         return json_err(status, "upstream_error");
     }
-    out.body(Body::from(b))
-        .unwrap_or_else(|_| json_err(StatusCode::BAD_GATEWAY, "bad_upstream_response"))
+    match out.body(Body::from(b)) {
+        Ok(r) => {
+            // Charge the total only for an accepted (< 400) answer that is being relayed;
+            // every other path drops the reservation, which releases it.
+            if status.as_u16() < 400 {
+                reservation.commit(now_secs());
+            }
+            r
+        }
+        Err(_) => json_err(StatusCode::BAD_GATEWAY, "bad_upstream_response"),
+    }
 }
 
 /// The upstream body, at most `MAX_UPSTREAM_BODY` bytes: 502 `upstream_too_large` beyond it
@@ -714,6 +764,73 @@ mod tests {
             let v: serde_json::Value = r.json().await.unwrap();
             assert_eq!(v["error"], "upstream_too_large", "{route}");
         }
+    }
+
+    /// Many requests admitted at once against an upstream that blocks until released: at most
+    /// `total` get through, the rest are refused up front (the old check-then-charge let every
+    /// one of them through).
+    #[tokio::test]
+    async fn concurrent_requests_never_exceed_the_total() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        const TOTAL: usize = 3;
+        const N: usize = 20;
+        #[derive(Clone)]
+        struct Up {
+            gate: Arc<tokio::sync::Semaphore>,
+            hits: Arc<AtomicUsize>,
+        }
+        async fn blocking(State(u): State<Up>) -> Response {
+            u.hits.fetch_add(1, SeqCst);
+            u.gate.acquire().await.unwrap().forget();
+            (StatusCode::OK, "{}").into_response()
+        }
+        let up = Up {
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            hits: Arc::new(AtomicUsize::new(0)),
+        };
+        let upstream = serve(Router::new().route("/{*rest}", any(blocking)).with_state(up.clone())).await;
+        let gw = serve(routes(InstanceProxy::new(open(1000, TOTAL), &upstream).unwrap())).await;
+        let http = reqwest::Client::new();
+        let refused = Arc::new(AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..N)
+            .map(|i| {
+                let (http, gw, refused) = (http.clone(), gw.clone(), refused.clone());
+                tokio::spawn(async move {
+                    let status = http
+                        .post(format!("{gw}/api/instances/discover"))
+                        .header("cf-connecting-ip", format!("10.1.0.{i}"))
+                        .body("{}")
+                        .send()
+                        .await
+                        .unwrap()
+                        .status();
+                    if status == 429 {
+                        refused.fetch_add(1, SeqCst);
+                    }
+                    status
+                })
+            })
+            .collect();
+        // Every request is either parked at the upstream or already refused.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while up.hits.load(SeqCst) + refused.load(SeqCst) < N {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all requests settle at the upstream or the limiter");
+        up.gate.add_permits(N);
+        let mut ok = 0;
+        for t in tasks {
+            match t.await.unwrap().as_u16() {
+                200 => ok += 1,
+                429 => {}
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!(ok, TOTAL, "at most the total is accepted");
+        assert_eq!(up.hits.load(SeqCst), TOTAL, "nothing beyond the total reached upstream");
+        assert_eq!(refused.load(SeqCst), N - TOTAL);
     }
 
     fn chunked(sizes: &[usize]) -> Body {
