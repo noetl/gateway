@@ -70,8 +70,8 @@
 //!   `bad_request_body`. The upstream timeout is 35 s, above the server's 25 s inbox long-poll.
 //! * Upstream responses over 4 MiB are not relayed (502 `upstream_too_large`); the body is
 //!   streamed with a hard cap, never buffered unbounded. Upstream 5xx bodies never reach the
-//!   public: the status passes through with a generic `{"error":"upstream_error"}` (a short
-//!   body prefix is logged). 2xx and 4xx bodies pass through unchanged. Of the upstream
+//!   public: the status passes through with a generic `{"error":"upstream_error"}`. At most
+//!   the first 1 KiB of such a body is read, and a short prefix of it is logged. 2xx and 4xx bodies pass through unchanged. Of the upstream
 //!   headers only `content-type` is relayed; the gateway adds `cache-control: no-store` and
 //!   `x-content-type-options: nosniff`.
 
@@ -101,6 +101,8 @@ pub const MAX_BODY: usize = 2 * 1024 * 1024;
 /// Hard cap on an upstream response body relayed to the public (502 beyond it).
 pub const MAX_UPSTREAM_BODY: usize = 4 * 1024 * 1024;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(35);
+/// Of an upstream 5xx body, at most this much is read (for the log line).
+const LOG_PREFIX_BYTES: usize = 1024;
 /// Deadline for receiving the whole request body (slow-body clients get 408).
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// The rate-limit window, as for guest sessions.
@@ -621,6 +623,14 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
         }
     };
     let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if status.is_server_error() {
+        // Never relay server internals to the public; log a short prefix (read no more than
+        // that), no headers.
+        let head = read_prefix(res, LOG_PREFIX_BYTES).await;
+        let prefix: String = String::from_utf8_lossy(&head).chars().take(200).collect();
+        tracing::warn!(route, status = status.as_u16(), body_prefix = %prefix, "instance proxy: upstream error");
+        return json_err(status, "upstream_error");
+    }
     let mut out = Response::builder()
         .status(status)
         .header(CACHE_CONTROL, "no-store")
@@ -636,12 +646,6 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
         Ok(b) => b,
         Err(r) => return r,
     };
-    if status.is_server_error() {
-        // Never relay server internals to the public; log a short prefix, no headers.
-        let prefix: String = String::from_utf8_lossy(&b).chars().take(200).collect();
-        tracing::warn!(route, status = status.as_u16(), body_prefix = %prefix, "instance proxy: upstream error");
-        return json_err(status, "upstream_error");
-    }
     match out.body(Body::from(b)) {
         Ok(r) => {
             // Charge the total only for an accepted (< 400) answer that is being relayed;
@@ -653,6 +657,19 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
         }
         Err(_) => json_err(StatusCode::BAD_GATEWAY, "bad_upstream_response"),
     }
+}
+
+/// At most the first `max` bytes of an upstream body, for logging; the rest is never read
+/// (a read error just ends the prefix early).
+async fn read_prefix(mut res: reqwest::Response, max: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    while buf.len() < max {
+        match res.chunk().await {
+            Ok(Some(chunk)) => buf.extend_from_slice(&chunk[..chunk.len().min(max - buf.len())]),
+            _ => break,
+        }
+    }
+    buf
 }
 
 /// The upstream body, at most `MAX_UPSTREAM_BODY` bytes: 502 `upstream_too_large` beyond it
@@ -874,6 +891,14 @@ mod tests {
                     r#"{"moved":true}"#,
                 )
                     .into_response(),
+                // A 5xx whose body never ends: only a prefix may be read.
+                "/api/instances/tasks/submit" => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Body::from_stream(futures::stream::repeat_with(|| {
+                        Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 65536]))
+                    })),
+                )
+                    .into_response(),
                 // Over the cap with a content-length.
                 "/api/instances/tasks/status" => vec![b'a'; MAX_UPSTREAM_BODY + 1].into_response(),
                 // Over the cap, chunked (no content-length).
@@ -1041,6 +1066,16 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 500);
         assert!(r.headers().get("x-internal").is_none());
+        assert_eq!(r.text().await.unwrap(), r#"{"error":"upstream_error"}"#);
+        // A 5xx body is never read past its log prefix, even if it never ends.
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            http.post(format!("{gw}/api/instances/tasks/submit")).body("{}").send(),
+        )
+        .await
+        .expect("answered without reading the whole 5xx body")
+        .unwrap();
+        assert_eq!(r.status(), 503);
         assert_eq!(r.text().await.unwrap(), r#"{"error":"upstream_error"}"#);
         for route in ["tasks/status", "tasks/result"] {
             let r = http
