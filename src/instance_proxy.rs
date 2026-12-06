@@ -71,7 +71,9 @@ impl InstanceProxyConfig {
     }
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Self>> {
-        let on = get(ENABLE_ENV).map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
+        let on = get(ENABLE_ENV)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
         match on.as_str() {
             "on" | "true" | "1" => {}
             "" | "off" | "false" | "0" => return Ok(None),
@@ -83,9 +85,14 @@ impl InstanceProxyConfig {
                 Some(v) => v.parse().map_err(|e| anyhow::anyhow!("{k}={v:?}: {e}")),
             }
         };
-        let ip_header = match get("GATEWAY_CLIENT_IP_HEADER").map(|h| h.trim().to_string()).filter(|h| !h.is_empty()) {
+        let ip_header = match get("GATEWAY_CLIENT_IP_HEADER")
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+        {
             None => None,
-            Some(h) => Some(HeaderName::try_from(h.as_str()).map_err(|e| anyhow::anyhow!("GATEWAY_CLIENT_IP_HEADER={h:?}: {e}"))?),
+            Some(h) => Some(
+                HeaderName::try_from(h.as_str()).map_err(|e| anyhow::anyhow!("GATEWAY_CLIENT_IP_HEADER={h:?}: {e}"))?,
+            ),
         };
         Ok(Some(Self {
             per_ip: num("GATEWAY_INSTANCE_IP_PER_HOUR", 3600)?,
@@ -117,7 +124,10 @@ impl InstanceProxy {
     }
 
     fn admit(&self, ip: &str, now: u64) -> Result<(), u64> {
-        let keys = [(format!("inst:ip:{ip}"), self.config.per_ip), ("inst:all".to_string(), self.config.total)];
+        let keys = [
+            (format!("inst:ip:{ip}"), self.config.per_ip),
+            ("inst:all".to_string(), self.config.total),
+        ];
         self.limiter.lock().unwrap_or_else(|e| e.into_inner()).admit(&keys, now)
     }
 }
@@ -135,13 +145,21 @@ pub fn routes(state: Arc<InstanceProxy>) -> Router {
 }
 
 fn json_err(status: StatusCode, error: &str) -> Response {
-    (status, [(CACHE_CONTROL, HeaderValue::from_static("no-store"))], axum::Json(json!({ "error": error }))).into_response()
+    (
+        status,
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        axum::Json(json!({ "error": error })),
+    )
+        .into_response()
 }
 
 /// The only request header that reaches the server.
 pub(crate) fn forwarded_headers(incoming: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
-    let ct = incoming.get(CONTENT_TYPE).cloned().unwrap_or(HeaderValue::from_static("application/json"));
+    let ct = incoming
+        .get(CONTENT_TYPE)
+        .cloned()
+        .unwrap_or(HeaderValue::from_static("application/json"));
     out.insert(CONTENT_TYPE, ct);
     out
 }
@@ -177,11 +195,17 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
     };
     let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut out = Response::builder().status(status).header(CACHE_CONTROL, "no-store");
-    if let Some(v) = res.headers().get(CONTENT_TYPE.as_str()).and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()) {
+    if let Some(v) = res
+        .headers()
+        .get(CONTENT_TYPE.as_str())
+        .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok())
+    {
         out = out.header(CONTENT_TYPE, v);
     }
     match res.bytes().await {
-        Ok(b) => out.body(Body::from(b)).unwrap_or_else(|_| json_err(StatusCode::BAD_GATEWAY, "bad_upstream_response")),
+        Ok(b) => out
+            .body(Body::from(b))
+            .unwrap_or_else(|_| json_err(StatusCode::BAD_GATEWAY, "bad_upstream_response")),
         Err(_) => json_err(StatusCode::BAD_GATEWAY, "upstream_read_failed"),
     }
 }
@@ -205,14 +229,24 @@ mod tests {
         assert!(cfg(&[(ENABLE_ENV, "yes please")]).is_err());
         let c = cfg(&[(ENABLE_ENV, "on")]).unwrap().unwrap();
         assert_eq!((c.per_ip, c.total), (3600, 60000));
-        let c = cfg(&[(ENABLE_ENV, "1"), ("GATEWAY_INSTANCE_IP_PER_HOUR", "7"), ("GATEWAY_INSTANCE_TOTAL_PER_HOUR", "9")]).unwrap().unwrap();
+        let c = cfg(&[
+            (ENABLE_ENV, "1"),
+            ("GATEWAY_INSTANCE_IP_PER_HOUR", "7"),
+            ("GATEWAY_INSTANCE_TOTAL_PER_HOUR", "9"),
+        ])
+        .unwrap()
+        .unwrap();
         assert_eq!((c.per_ip, c.total), (7, 9));
     }
 
     async fn mock() -> String {
         async fn echo(method: Method, uri: axum::http::Uri, h: HeaderMap, body: Bytes) -> Response {
             let names: Vec<String> = h.keys().map(|k| k.to_string()).collect();
-            (StatusCode::ACCEPTED, axum::Json(json!({"method": method.as_str(), "path": uri.path(), "headers": names, "len": body.len()}))).into_response()
+            (
+                StatusCode::ACCEPTED,
+                axum::Json(json!({"method": method.as_str(), "path": uri.path(), "headers": names, "len": body.len()})),
+            )
+                .into_response()
         }
         let app = Router::new().route("/{*rest}", any(echo));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -224,14 +258,22 @@ mod tests {
     async fn serve(app: Router) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+        tokio::spawn(async move {
+            axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap()
+        });
         format!("http://{addr}")
     }
 
     #[tokio::test]
     async fn forwards_the_eight_routes_unchanged_and_nothing_else() {
         let up = mock().await;
-        let c = InstanceProxyConfig { per_ip: 1000, total: 1000, ip_header: None };
+        let c = InstanceProxyConfig {
+            per_ip: 1000,
+            total: 1000,
+            ip_header: None,
+        };
         let app = routes(InstanceProxy::new(c, &up).unwrap())
             .merge(Router::new().route("/api/{*path}", any(|| async { (StatusCode::NOT_FOUND, "not here") })));
         let gw = serve(app).await;
@@ -250,26 +292,63 @@ mod tests {
             let v: serde_json::Value = res.json().await.unwrap();
             assert_eq!(v["path"], format!("/api/instances/{r}"));
             assert_eq!(v["method"], "POST");
-            let hs: Vec<&str> = v["headers"].as_array().unwrap().iter().filter_map(|h| h.as_str()).collect();
+            let hs: Vec<&str> = v["headers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|h| h.as_str())
+                .collect();
             assert!(hs.contains(&"content-type"), "{hs:?}");
-            assert!(!hs.iter().any(|h| *h == "authorization" || *h == "cookie" || h.starts_with("x-")), "{hs:?}");
+            assert!(
+                !hs.iter()
+                    .any(|h| *h == "authorization" || *h == "cookie" || h.starts_with("x-")),
+                "{hs:?}"
+            );
         }
         // The operator routes are never exposed, nor anything else under /api/instances.
-        for p in ["/api/runtime/instances", "/api/runtime/instances/enrollments", "/api/instances/other"] {
+        for p in [
+            "/api/runtime/instances",
+            "/api/runtime/instances/enrollments",
+            "/api/instances/other",
+        ] {
             assert_eq!(http.post(format!("{gw}{p}")).send().await.unwrap().status(), 404, "{p}");
         }
-        assert_eq!(http.get(format!("{gw}/api/instances/discover")).send().await.unwrap().status(), 405);
+        assert_eq!(
+            http.get(format!("{gw}/api/instances/discover"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            405
+        );
         let big = vec![b'a'; MAX_BODY + 1];
-        assert_eq!(http.post(format!("{gw}/api/instances/register")).body(big).send().await.unwrap().status(), 413);
+        assert_eq!(
+            http.post(format!("{gw}/api/instances/register"))
+                .body(big)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            413
+        );
     }
 
     #[tokio::test]
     async fn rate_limited_and_unreachable() {
         let up = mock().await;
-        let c = InstanceProxyConfig { per_ip: 2, total: 100, ip_header: Some(HeaderName::from_static("cf-connecting-ip")) };
+        let c = InstanceProxyConfig {
+            per_ip: 2,
+            total: 100,
+            ip_header: Some(HeaderName::from_static("cf-connecting-ip")),
+        };
         let gw = serve(routes(InstanceProxy::new(c, &up).unwrap())).await;
         let http = reqwest::Client::new();
-        let call = |ip: &'static str| http.post(format!("{gw}/api/instances/discover")).header("cf-connecting-ip", ip).body("{}").send();
+        let call = |ip: &'static str| {
+            http.post(format!("{gw}/api/instances/discover"))
+                .header("cf-connecting-ip", ip)
+                .body("{}")
+                .send()
+        };
         assert_eq!(call("1.1.1.1").await.unwrap().status(), 202);
         assert_eq!(call("1.1.1.1").await.unwrap().status(), 202);
         let r = call("1.1.1.1").await.unwrap();
@@ -277,8 +356,21 @@ mod tests {
         assert!(r.headers().get("retry-after").is_some());
         assert_eq!(call("2.2.2.2").await.unwrap().status(), 202);
 
-        let c = InstanceProxyConfig { per_ip: 10, total: 10, ip_header: None };
+        let c = InstanceProxyConfig {
+            per_ip: 10,
+            total: 10,
+            ip_header: None,
+        };
         let gw = serve(routes(InstanceProxy::new(c, "http://127.0.0.1:9").unwrap())).await;
-        assert_eq!(reqwest::Client::new().post(format!("{gw}/api/instances/register")).body("{}").send().await.unwrap().status(), 502);
+        assert_eq!(
+            reqwest::Client::new()
+                .post(format!("{gw}/api/instances/register"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            502
+        );
     }
 }
