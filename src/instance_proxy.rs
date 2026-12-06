@@ -740,6 +740,11 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// Where connecting is refused at once: port 1 on loopback. It has no listener on a normal
+    /// macOS or Linux host and is never handed out as an ephemeral port, so (unlike a
+    /// bound-then-released port) no concurrently running test can take it.
+    const UNREACHABLE: &str = "http://127.0.0.1:1";
+
     async fn serve(app: Router) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -846,12 +851,7 @@ mod tests {
             total: 10,
             ip_header: None,
         };
-        // A port that was just free: reserve it, then release it so nothing listens there.
-        let dead = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            l.local_addr().unwrap()
-        };
-        let gw = serve(routes(InstanceProxy::new(c, &format!("http://{dead}")).unwrap())).await;
+        let gw = serve(routes(InstanceProxy::new(c, UNREACHABLE).unwrap())).await;
         let r = reqwest::Client::new()
             .post(format!("{gw}/api/instances/register"))
             .body("{}")
@@ -1433,11 +1433,7 @@ mod tests {
         assert_eq!(call("discover").await.unwrap().status(), 200);
         assert_eq!(call("discover").await.unwrap().status(), 429);
 
-        let dead = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            l.local_addr().unwrap()
-        };
-        let proxy = InstanceProxy::new(open(100, 1), &format!("http://{dead}")).unwrap();
+        let proxy = InstanceProxy::new(open(100, 1), UNREACHABLE).unwrap();
         let gw = serve(routes(proxy.clone())).await;
         for _ in 0..3 {
             let r = http
