@@ -20,6 +20,10 @@
 //!   default 60000), with the same trusted client-IP header (`GATEWAY_CLIENT_IP_HEADER`) as
 //!   guest sessions. One instance heartbeating and long-polling uses about 400 requests an hour.
 //!   - The **per-IP** limit is charged up front, for every request that reaches the handler.
+//!     IPv4 addresses are keyed by the full address, IPv6 by their /64 prefix (one site or
+//!     host usually owns a whole /64, so rotating through it buys no fresh buckets). At most
+//!     20 000 keys are tracked; expired keys are pruned at most once per 30 s, and when the
+//!     table is still full a request from a new key is refused (429).
 //!   - The **total** limit is *reserved* up front, atomically: a request is admitted only if
 //!     completed plus in-flight requests are below the total (else 429 before anything is
 //!     forwarded), so the total can never be exceeded, even under concurrency. The
@@ -32,7 +36,7 @@
 //!   - **Client IP.** With `GATEWAY_CLIENT_IP_HEADER` set, the gateway must only be
 //!     reachable through a trusted proxy that sets or overwrites that header; otherwise a
 //!     client picks its own per-IP bucket. The value (last list entry, as for guest sessions)
-//!     is used only if it parses as an IP address, in canonical form; anything else falls back
+//!     is used only if it parses as an IP address (then keyed as above); anything else falls back
 //!     to the socket peer. Unset, every caller behind a proxy shares the proxy's socket-peer
 //!     bucket (a startup warning says so).
 //! * Bodies over 2 MiB are refused (413) before anything is sent (a task result may be 1 MiB,
@@ -44,8 +48,8 @@
 //!   public: the status passes through with a generic `{"error":"upstream_error"}` (a short
 //!   body prefix is logged). 2xx and 4xx bodies pass through unchanged.
 
-use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -63,7 +67,7 @@ use axum::{
 use futures::StreamExt;
 use serde_json::json;
 
-use crate::guest::{client_ip, now_secs, Limiter};
+use crate::guest::{client_ip, now_secs};
 
 pub const ENABLE_ENV: &str = "GATEWAY_INSTANCE_PROXY";
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -74,6 +78,10 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(35);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// The rate-limit window, as for guest sessions.
 const WINDOW_SECS: u64 = 3600;
+/// Hard cap on per-IP limiter keys tracked at once.
+const MAX_IP_KEYS: usize = 20_000;
+/// Expired per-IP keys are swept at most this often.
+const PRUNE_EVERY_SECS: u64 = 30;
 
 /// The instance routes the gateway passes through. Nothing else under `/api/instances`.
 pub const ROUTES: [&str; 8] = [
@@ -137,7 +145,7 @@ pub struct InstanceProxy {
     base_url: String,
     client: reqwest::Client,
     /// Per-IP limits (charged up front).
-    limiter: Mutex<Limiter>,
+    per_ip: Mutex<IpWindow>,
     /// Accepted forwards in the current window, for the total limit (see the module doc).
     total: Mutex<TotalWindow>,
 }
@@ -187,6 +195,62 @@ impl TotalWindow {
     }
 }
 
+/// Per-IP rolling-window counters with a bounded key table (see the module doc).
+struct IpWindow {
+    hits: HashMap<String, VecDeque<u64>>,
+    max_keys: usize,
+    /// When expired keys were last swept (`None`: never).
+    last_prune: Option<u64>,
+}
+
+impl IpWindow {
+    fn new(max_keys: usize) -> Self {
+        Self {
+            hits: HashMap::new(),
+            max_keys,
+            last_prune: None,
+        }
+    }
+
+    fn prune_queue(q: &mut VecDeque<u64>, now: u64) {
+        while q.front().is_some_and(|&t| t + WINDOW_SECS <= now) {
+            q.pop_front();
+        }
+    }
+
+    /// Charge one hit to `key`, or `Err(seconds to wait)`.
+    fn admit(&mut self, key: &str, limit: usize, now: u64) -> Result<(), u64> {
+        // Amortized sweep: at most once per PRUNE_EVERY_SECS, never per request.
+        if self.last_prune.is_none_or(|t| now >= t + PRUNE_EVERY_SECS) {
+            self.hits.retain(|_, q| {
+                Self::prune_queue(q, now);
+                !q.is_empty()
+            });
+            self.last_prune = Some(now);
+        }
+        if let Some(q) = self.hits.get_mut(key) {
+            Self::prune_queue(q, now);
+            if q.len() >= limit {
+                // limit 0 refuses everything; wait a full window.
+                let oldest = q.front().copied().unwrap_or(now);
+                return Err((oldest + WINDOW_SECS).saturating_sub(now).max(1));
+            }
+            q.push_back(now);
+            return Ok(());
+        }
+        if limit == 0 {
+            return Err(WINDOW_SECS);
+        }
+        if self.hits.len() >= self.max_keys {
+            // Full even after the last sweep: refuse new keys until the next one.
+            let next = self.last_prune.map_or(now, |t| t + PRUNE_EVERY_SECS);
+            return Err(next.saturating_sub(now).max(1));
+        }
+        self.hits.insert(key.to_string(), VecDeque::from([now]));
+        Ok(())
+    }
+}
+
 /// A reserved total slot. Dropped without [`TotalReservation::commit`] (rejected, failed or
 /// cancelled request), it is released without charging the total.
 struct TotalReservation<'a> {
@@ -226,7 +290,7 @@ impl InstanceProxy {
             config,
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
-            limiter: Mutex::new(Limiter::default()),
+            per_ip: Mutex::new(IpWindow::new(MAX_IP_KEYS)),
             total: Mutex::new(TotalWindow::default()),
         }))
     }
@@ -242,11 +306,10 @@ impl InstanceProxy {
             total: &self.total,
             committed: false,
         };
-        let keys = [(format!("inst:ip:{ip}"), self.config.per_ip)];
-        self.limiter
+        self.per_ip
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .admit(&keys, now)?;
+            .admit(ip, self.config.per_ip, now)?;
         Ok(reservation)
     }
 }
@@ -273,12 +336,23 @@ fn json_err(status: StatusCode, error: &str) -> Response {
 }
 
 /// The per-IP limiter key: the same entry `guest::client_ip` picks from the trusted header,
-/// but only if it parses as an IP address (and in canonical form); anything else falls back
-/// to the socket peer, so arbitrary header strings cannot mint unbounded distinct keys.
+/// but only if it parses as an IP address; anything else falls back to the socket peer, so
+/// arbitrary header strings cannot mint unbounded distinct keys. See [`ip_key`].
 pub(crate) fn limiter_ip(ip_header: Option<&HeaderName>, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
     match client_ip(ip_header, headers, peer).parse::<IpAddr>() {
-        Ok(ip) => ip.to_string(),
-        Err(_) => peer.map(|p| p.ip().to_string()).unwrap_or_else(|| "unknown".into()),
+        Ok(ip) => ip_key(ip),
+        Err(_) => peer.map(|p| ip_key(p.ip())).unwrap_or_else(|| "unknown".into()),
+    }
+}
+
+/// IPv4 (including IPv4-mapped IPv6): the full address. IPv6: its /64 prefix.
+fn ip_key(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => format!("{}/64", Ipv6Addr::from(u128::from(v6) & !(u64::MAX as u128))),
+        },
     }
 }
 
@@ -868,7 +942,8 @@ mod tests {
             limiter_ip(Some(&h), &m, Some(peer))
         };
         assert_eq!(with("203.0.113.9"), "203.0.113.9");
-        assert_eq!(with("2001:DB8:0:0::1"), "2001:db8::1", "canonical form");
+        assert_eq!(with("2001:DB8:0:0::1"), "2001:db8::/64", "IPv6 keyed by /64");
+        assert_eq!(with("::ffff:203.0.113.9"), "203.0.113.9", "IPv4-mapped is IPv4");
         assert_eq!(
             with("spoof, 198.51.100.4"),
             "198.51.100.4",
@@ -878,6 +953,75 @@ mod tests {
         assert_eq!(with("1.1.1.1, garbage-123"), "10.0.0.7");
         assert_eq!(limiter_ip(Some(&h), &HeaderMap::new(), Some(peer)), "10.0.0.7");
         assert_eq!(limiter_ip(None, &HeaderMap::new(), None), "unknown");
+    }
+
+    #[test]
+    fn ipv6_collapses_to_its_64() {
+        let k = |s: &str| ip_key(s.parse().unwrap());
+        assert_eq!(k("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), "2001:db8:1:2::/64");
+        assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff:ffff:ffff:ffff"));
+        assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"), "next /64 is another key");
+        assert_eq!(k("198.51.100.4"), "198.51.100.4");
+        assert_ne!(k("198.51.100.4"), k("198.51.100.5"), "IPv4 keyed by full address");
+    }
+
+    #[tokio::test]
+    async fn ipv6_addresses_in_one_64_share_a_bucket() {
+        let (up, _) = scripted().await;
+        let gw = serve(routes(InstanceProxy::new(open(2, 100), &up).unwrap())).await;
+        let http = reqwest::Client::new();
+        let call = |ip: &'static str| {
+            http.post(format!("{gw}/api/instances/discover"))
+                .header("cf-connecting-ip", ip)
+                .body("{}")
+                .send()
+        };
+        assert_eq!(call("2001:db8:0:1::1").await.unwrap().status(), 200);
+        assert_eq!(call("2001:db8:0:1::2").await.unwrap().status(), 200);
+        assert_eq!(call("2001:db8:0:1:dead:beef::9").await.unwrap().status(), 429);
+        assert_eq!(call("2001:db8:0:2::1").await.unwrap().status(), 200);
+    }
+
+    #[test]
+    fn ip_window_caps_keys_and_prunes_at_most_every_30s() {
+        let mut w = IpWindow::new(2);
+        assert!(w.admit("a", 5, 0).is_ok());
+        assert!(w.admit("b", 5, 0).is_ok());
+        // Full: a new key is refused (until the next sweep), known keys still count.
+        assert_eq!(w.admit("c", 5, 1), Err(PRUNE_EVERY_SECS - 1));
+        assert!(w.admit("a", 5, 1).is_ok());
+        assert_eq!(w.hits.len(), 2, "refused keys are not stored");
+        // A sweep after "a" and "b" expired frees the table.
+        let t = WINDOW_SECS + 1;
+        assert!(w.admit("c", 5, t).is_ok());
+        assert_eq!(w.hits.len(), 1);
+        assert!(w.admit("d", 5, t).is_ok());
+        // Both expire at t + WINDOW_SECS. A sweep runs just before that (and the new key is
+        // refused, the table being full) ...
+        let t2 = t + WINDOW_SECS - 1;
+        assert!(w.admit("x", 5, t2).is_err());
+        assert_eq!(w.last_prune, Some(t2));
+        // ... so right after they expire no sweep is due yet: still full for new keys.
+        let t3 = t2 + 5;
+        assert!(w.admit("e", 5, t3).is_err());
+        assert_eq!(w.hits.len(), 2, "no sweep within 30 s of the last one");
+        // Once the sweep is due, the expired keys go and the new key fits.
+        let t4 = t2 + PRUNE_EVERY_SECS;
+        assert!(w.admit("e", 5, t4).is_ok());
+        assert_eq!(w.hits.len(), 1);
+        // limit 0 refuses without storing anything.
+        assert_eq!(w.admit("z", 0, t4), Err(WINDOW_SECS));
+        assert_eq!(w.hits.len(), 1);
+    }
+
+    #[test]
+    fn ip_window_limits_per_key() {
+        let mut w = IpWindow::new(MAX_IP_KEYS);
+        assert!(w.admit("a", 2, 10).is_ok());
+        assert!(w.admit("a", 2, 20).is_ok());
+        assert_eq!(w.admit("a", 2, 30), Err(WINDOW_SECS - 20));
+        assert!(w.admit("b", 2, 30).is_ok());
+        assert!(w.admit("a", 2, 10 + WINDOW_SECS).is_ok(), "oldest hit expired");
     }
 
     #[tokio::test]
