@@ -509,6 +509,11 @@ async fn main() -> anyhow::Result<()> {
     // No gateway auth (each body is a signed envelope the server verifies); operator routes
     // are never exposed.
     let instance_routes = match instance_proxy::InstanceProxyConfig::from_env()? {
+        Some(_) if scoped.is_some() => {
+            tracing::warn!("{}=on is ignored in scoped-app mode: instance routes are not mounted",
+                instance_proxy::ENABLE_ENV);
+            Router::new()
+        }
         Some(c) => {
             tracing::info!(per_ip_per_hour = c.per_ip, total_per_hour = c.total,
                 "Instance proxy ON: POST /api/instances/{{register,deregister,discover,enroll,inbox,tasks/*}}");
