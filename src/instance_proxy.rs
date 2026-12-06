@@ -37,6 +37,8 @@
 //!   plus the envelope), counted as the body streams in (with or without `content-length`). The whole
 //!   body must arrive within 15 s (else 408 `request_timeout`); other read failures are 400
 //!   `bad_request_body`. The upstream timeout is 35 s, above the server's 25 s inbox long-poll.
+//! * Upstream responses over 4 MiB are not relayed (502 `upstream_too_large`); the body is
+//!   streamed with a hard cap, never buffered unbounded.
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
@@ -61,6 +63,8 @@ use crate::guest::{client_ip, now_secs, Limiter};
 
 pub const ENABLE_ENV: &str = "GATEWAY_INSTANCE_PROXY";
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
+/// Hard cap on an upstream response body relayed to the public (502 beyond it).
+pub const MAX_UPSTREAM_BODY: usize = 4 * 1024 * 1024;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(35);
 /// Deadline for receiving the whole request body (slow-body clients get 408).
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -310,11 +314,34 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
     {
         out = out.header(CONTENT_TYPE, v);
     }
-    match res.bytes().await {
-        Ok(b) => out
-            .body(Body::from(b))
-            .unwrap_or_else(|_| json_err(StatusCode::BAD_GATEWAY, "bad_upstream_response")),
-        Err(_) => json_err(StatusCode::BAD_GATEWAY, "upstream_read_failed"),
+    let b = match read_upstream(res).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    out.body(Body::from(b))
+        .unwrap_or_else(|_| json_err(StatusCode::BAD_GATEWAY, "bad_upstream_response"))
+}
+
+/// The upstream body, at most `MAX_UPSTREAM_BODY` bytes: 502 `upstream_too_large` beyond it
+/// (refused up front when `content-length` already says so), 502 `upstream_read_failed` when
+/// the read fails.
+async fn read_upstream(mut res: reqwest::Response) -> Result<Bytes, Response> {
+    let too_large = || json_err(StatusCode::BAD_GATEWAY, "upstream_too_large");
+    if res.content_length().is_some_and(|n| n > MAX_UPSTREAM_BODY as u64) {
+        return Err(too_large());
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match res.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > MAX_UPSTREAM_BODY {
+                    return Err(too_large());
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(Bytes::from(buf)),
+            Err(_) => return Err(json_err(StatusCode::BAD_GATEWAY, "upstream_read_failed")),
+        }
     }
 }
 
