@@ -19,8 +19,13 @@
 //!   (`GATEWAY_INSTANCE_IP_PER_HOUR`, default 3600; `GATEWAY_INSTANCE_TOTAL_PER_HOUR`,
 //!   default 60000), with the same trusted client-IP header (`GATEWAY_CLIENT_IP_HEADER`) as
 //!   guest sessions. One instance heartbeating and long-polling uses about 400 requests an hour.
-//!   - The **per-IP** limit is charged up front, for every request that reaches the handler.
-//!     IPv4 addresses are keyed by the full address, IPv6 by their /64 prefix (one site or
+//!   - **Order.** Per-IP rate check → in-flight permits → read the body → reserve a total
+//!     slot → forward → relay. Each step that refuses answers 429 (or 408/413/400 for the
+//!     body) without charging the later ones, and every permit, in-flight count and
+//!     reservation is held by an RAII guard. A guard is released on every exit path,
+//!     including when the client disconnects and the handler future is dropped.
+//!   - The **per-IP** limit is charged up front, for every request that also gets its
+//!     in-flight permits. IPv4 addresses are keyed by the full address, IPv6 by their /64 prefix (one site or
 //!     host usually owns a whole /64, so rotating through it buys no fresh buckets).
 //!   - Each key holds fixed-size state (about 260 bytes): 61 one-minute sub-window counters in
 //!     a ring, so memory does not grow with the limit. A request is admitted if the sum over
@@ -37,7 +42,14 @@
 //!     total limit still backstops.
 //!   - All limiter time is monotonic (seconds since the proxy started), so wall-clock steps
 //!     cannot stall sweeps or stretch windows.
-//!   - The **total** limit is *reserved* up front, atomically: a request is admitted only if
+//!   - **Concurrency.** At most 256 requests are handled at once in total and at most 8
+//!     per key (counted in the per-IP state, which is never swept or evicted while a request
+//!     is in flight). Past either cap the request gets 429 with `Retry-After: 1`, and nothing
+//!     is charged, not even the per-IP rate. This bounds buffered bodies and stalled uploads
+//!     regardless of the hourly limits.
+//!   - The **total** limit is *reserved* atomically once the body has arrived, right before
+//!     forwarding. A slow or stalled body therefore never holds a total slot (only its
+//!     in-flight permits). A request is admitted only if
 //!     completed plus in-flight requests are below the total (else 429 before anything is
 //!     forwarded), so the total can never be exceeded, even under concurrency. The
 //!     reservation is *committed* (charged) only when the server answered with a status
@@ -104,6 +116,10 @@ const SUB_SECS: u64 = 60;
 const SUBS: u64 = WINDOW_SECS / SUB_SECS + 1;
 /// When the key table is full, this fraction (1/n) of it is evicted at once.
 const EVICT_DIVISOR: usize = 10;
+/// Requests handled at once, all keys together (429 beyond it).
+const MAX_IN_FLIGHT: usize = 256;
+/// Requests handled at once per per-IP key (429 beyond it).
+const MAX_IP_IN_FLIGHT: u32 = 8;
 
 /// The instance routes the gateway passes through. Nothing else under `/api/instances`.
 pub const ROUTES: [&str; 8] = [
@@ -166,7 +182,7 @@ pub struct InstanceProxy {
     config: InstanceProxyConfig,
     base_url: String,
     client: reqwest::Client,
-    /// Per-IP limits (charged up front).
+    /// Per-IP limits (charged up front) and per-IP in-flight counts.
     per_ip: Mutex<IpWindow>,
     /// Accepted forwards in the current window, for the total limit (see the module doc).
     total: Mutex<TotalWindow>,
@@ -174,9 +190,11 @@ pub struct InstanceProxy {
     body_read_timeout: Duration,
     /// Origin of the monotonic limiter clock (see [`InstanceProxy::now`]).
     epoch: Instant,
+    /// The `MAX_IN_FLIGHT` global in-flight permits.
+    slots: tokio::sync::Semaphore,
 }
 
-/// The `inst:all` rolling-window counter. A slot is *reserved* at admission (in-flight
+/// The `inst:all` rolling-window counter. A slot is *reserved* right before forwarding (in-flight
 /// reservations count against the limit, so the total can never be exceeded) and later either
 /// *committed* (charged, timestamped) or *released* (no charge).
 #[derive(Default)]
@@ -229,6 +247,8 @@ struct IpState {
     head: u64,
     /// When this key last made a request, for least-recently-seen eviction.
     last_seen: u64,
+    /// Requests from this key being handled right now (at most `MAX_IP_IN_FLIGHT`).
+    in_flight: u32,
 }
 
 impl IpState {
@@ -237,6 +257,7 @@ impl IpState {
             counts: [0; SUBS as usize],
             head: now / SUB_SECS,
             last_seen: now,
+            in_flight: 0,
         }
     }
 
@@ -274,9 +295,10 @@ impl IpState {
         ((oldest + SUBS) * SUB_SECS).saturating_sub(now).max(1)
     }
 
-    /// Nothing counted any more: every sub-window it touched has left the span.
+    /// Nothing in flight and nothing counted any more (every sub-window it touched has left
+    /// the span).
     fn is_idle(&self, now: u64) -> bool {
-        now / SUB_SECS >= self.head + SUBS
+        self.in_flight == 0 && now / SUB_SECS >= self.head + SUBS
     }
 }
 
@@ -314,20 +336,23 @@ impl IpWindow {
 
     /// Make room for one new key when the table is full: evict the least-recently-seen tenth
     /// (at most once per `PRUNE_EVERY_SECS`), otherwise the single least-recently-seen key.
+    /// Keys with requests in flight are never evicted. If every key has one (at most
+    /// `MAX_IN_FLIGHT` keys can), the table briefly grows past `max_keys` by that much.
     fn make_room(&mut self, now: u64) {
         if self.keys.len() < self.max_keys {
             return;
         }
+        let idle = self.keys.iter().filter(|(_, s)| s.in_flight == 0);
         let victims: Vec<String> = if due(self.last_bulk_evict, now) {
             self.last_bulk_evict = Some(now);
-            let mut by_age: Vec<(u64, &String)> = self.keys.iter().map(|(k, s)| (s.last_seen, k)).collect();
-            let n = (self.max_keys / EVICT_DIVISOR).clamp(1, by_age.len());
-            by_age.select_nth_unstable_by_key(n - 1, |e| e.0);
+            let mut by_age: Vec<(u64, &String)> = idle.map(|(k, s)| (s.last_seen, k)).collect();
+            let n = (self.max_keys / EVICT_DIVISOR).max(1).min(by_age.len());
+            if n > 0 {
+                by_age.select_nth_unstable_by_key(n - 1, |e| e.0);
+            }
             by_age[..n].iter().map(|(_, k)| (*k).clone()).collect()
         } else {
-            self.keys
-                .iter()
-                .min_by_key(|(_, s)| s.last_seen)
+            idle.min_by_key(|(_, s)| s.last_seen)
                 .map(|(k, _)| k.clone())
                 .into_iter()
                 .collect()
@@ -337,9 +362,12 @@ impl IpWindow {
         }
     }
 
-    /// Charge one hit to `key`, or `Err(seconds to wait)`. A new key is always tracked
-    /// (evicting others if the table is full); only its own count can refuse it.
-    fn admit(&mut self, key: &str, limit: usize, now: u64) -> Result<(), u64> {
+    /// Start a request from `key`: check its rate (`Err(seconds until a slot frees)`), then
+    /// its in-flight cap, then `acquire` (the global permit), the last two `Err(1)`. Only if
+    /// all pass is the hit charged and the key's in-flight count raised; pair with
+    /// [`IpWindow::finish`]. A new key is always tracked (evicting others if the table is
+    /// full); only its own state can refuse it.
+    fn start<T>(&mut self, key: &str, limit: usize, now: u64, acquire: impl FnOnce() -> Option<T>) -> Result<T, u64> {
         if limit == 0 {
             // Refuses everything; nothing worth storing.
             return Err(WINDOW_SECS);
@@ -355,9 +383,43 @@ impl IpWindow {
         if st.sum() >= limit as u64 {
             return Err(st.retry_after(now));
         }
+        if st.in_flight >= MAX_IP_IN_FLIGHT {
+            return Err(1);
+        }
+        let started = acquire().ok_or(1u64)?;
         let c = &mut st.counts[IpState::slot(st.head)];
         *c = c.saturating_add(1);
+        st.in_flight += 1;
+        Ok(started)
+    }
+
+    /// A request from `key` that [`IpWindow::start`] admitted is done.
+    fn finish(&mut self, key: &str) {
+        if let Some(st) = self.keys.get_mut(key) {
+            st.in_flight = st.in_flight.saturating_sub(1);
+        }
+    }
+
+    /// Charge one hit and finish it at once (the rate limit alone, for tests).
+    #[cfg(test)]
+    fn admit(&mut self, key: &str, limit: usize, now: u64) -> Result<(), u64> {
+        self.start(key, limit, now, || Some(()))?;
+        self.finish(key);
         Ok(())
+    }
+}
+
+/// A request's in-flight permits: one of the `MAX_IN_FLIGHT` global permits and one of its
+/// key's `MAX_IP_IN_FLIGHT`. Both are returned on drop, on every exit path.
+struct InFlight<'a> {
+    _global: tokio::sync::SemaphorePermit<'a>,
+    per_ip: &'a Mutex<IpWindow>,
+    key: String,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.per_ip.lock().unwrap_or_else(|e| e.into_inner()).finish(&self.key);
     }
 }
 
@@ -404,6 +466,7 @@ impl InstanceProxy {
             total: Mutex::new(TotalWindow::default()),
             body_read_timeout: BODY_READ_TIMEOUT,
             epoch: Instant::now(),
+            slots: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
         }))
     }
 
@@ -412,22 +475,32 @@ impl InstanceProxy {
         self.epoch.elapsed().as_secs()
     }
 
-    /// Up front: reserve a total slot (refused when completed + in-flight already reach the
-    /// total); then charge the per-IP limit. A per-IP refusal releases the reservation.
-    fn admit(&self, ip: &str, now: u64) -> Result<TotalReservation<'_>, u64> {
+    /// Up front: the per-IP rate, then the key's and the global in-flight permits, all under
+    /// the per-IP lock (`try_acquire` never blocks). Nothing is charged unless all pass.
+    fn admit(&self, ip: &str, now: u64) -> Result<InFlight<'_>, u64> {
+        let global =
+            self.per_ip
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .start(ip, self.config.per_ip, now, || self.slots.try_acquire().ok())?;
+        Ok(InFlight {
+            _global: global,
+            per_ip: &self.per_ip,
+            key: ip.to_string(),
+        })
+    }
+
+    /// Right before forwarding: reserve a total slot (refused when completed + in-flight
+    /// already reach the total).
+    fn reserve_total(&self, now: u64) -> Result<TotalReservation<'_>, u64> {
         self.total
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reserve(self.config.total, now)?;
-        let reservation = TotalReservation {
+        Ok(TotalReservation {
             total: &self.total,
             committed: false,
-        };
-        self.per_ip
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .admit(ip, self.config.per_ip, now)?;
-        Ok(reservation)
+        })
     }
 }
 
@@ -507,23 +580,31 @@ async fn read_body(body: Body, deadline: Duration) -> Result<Bytes, Response> {
     }
 }
 
+/// 429 `rate_limited` with `Retry-After: wait`.
+fn rate_limited(wait: u64) -> Response {
+    let mut r = json_err(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+        r.headers_mut().insert(RETRY_AFTER, v);
+    }
+    r
+}
+
 async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'static str) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let (parts, body) = req.into_parts();
     let ip = limiter_ip(s.config.ip_header.as_ref(), &parts.headers, peer);
-    let reservation = match s.admit(&ip, s.now()) {
-        Ok(r) => r,
-        Err(wait) => {
-            let mut r = json_err(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
-            if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
-                r.headers_mut().insert(RETRY_AFTER, v);
-            }
-            return r;
-        }
+    // Held (and released on drop) until the response is built, whatever the exit path.
+    let _in_flight = match s.admit(&ip, s.now()) {
+        Ok(p) => p,
+        Err(wait) => return rate_limited(wait),
     };
     let body = match read_body(body, s.body_read_timeout).await {
         Ok(b) => b,
         Err(r) => return r,
+    };
+    let reservation = match s.reserve_total(s.now()) {
+        Ok(r) => r,
+        Err(wait) => return rate_limited(wait),
     };
     let res = match s
         .client
@@ -1067,22 +1148,80 @@ mod tests {
         assert_eq!(read_body(broken, d).await.unwrap_err().status(), 400);
     }
 
-    /// A client that declares a body, sends part of it and stalls gets 408 once the
-    /// (shortened) deadline passes, and its reservation does not charge the total.
-    #[tokio::test]
-    async fn stalled_request_body_times_out_with_408() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (up, hits) = scripted().await;
-        let mut proxy = InstanceProxy::new(open(100, 1), &up).unwrap();
-        Arc::get_mut(&mut proxy).unwrap().body_read_timeout = Duration::from_millis(200);
-        let gw = serve(routes(proxy.clone())).await;
+    /// Open a connection that sends a POST from `ip` declaring a 100-byte body, sends only
+    /// part of it and stalls.
+    async fn stalled(gw: &str, ip: &str) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
         let addr = gw.trim_start_matches("http://");
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
         let head = format!(
-            "POST /api/instances/register HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
-             Content-Length: 100\r\n\r\n{{\"partial\":"
+            "POST /api/instances/register HTTP/1.1\r\nHost: {addr}\r\ncf-connecting-ip: {ip}\r\n\
+             Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{{\"partial\":"
         );
         s.write_all(head.as_bytes()).await.unwrap();
+        s
+    }
+
+    /// Requests from `key` currently holding in-flight permits.
+    fn ip_in_flight(p: &InstanceProxy, key: &str) -> u32 {
+        let w = p.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        w.keys.get(key).map_or(0, |s| s.in_flight)
+    }
+
+    /// Per-IP hits charged to `key` within the span.
+    fn ip_charged(p: &InstanceProxy, key: &str) -> u64 {
+        let w = p.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        w.keys.get(key).map_or(0, |s| s.sum())
+    }
+
+    /// (committed, reserved) total slots.
+    fn total_state(p: &InstanceProxy) -> (usize, usize) {
+        let t = p.total.lock().unwrap_or_else(|e| e.into_inner());
+        (t.hits.len(), t.in_flight)
+    }
+
+    async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !cond() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+    }
+
+    /// A client that declares a body, sends part of it and stalls holds its in-flight
+    /// permits but no total slot while stalled, and gets 408 once the (shortened) deadline
+    /// passes, releasing everything.
+    #[tokio::test]
+    async fn stalled_request_body_times_out_with_408() {
+        use tokio::io::AsyncReadExt;
+        let (up, hits) = scripted().await;
+        let mut proxy = InstanceProxy::new(open(100, 1), &up).unwrap();
+        Arc::get_mut(&mut proxy).unwrap().body_read_timeout = Duration::from_millis(1500);
+        let gw = serve(routes(proxy.clone())).await;
+        let mut s = stalled(&gw, "7.7.7.7").await;
+        wait_until("the stalled request is admitted", || {
+            ip_in_flight(&proxy, "7.7.7.7") == 1
+        })
+        .await;
+        // While stalled: permits held, no total slot reserved ...
+        assert_eq!(proxy.slots.available_permits(), MAX_IN_FLIGHT - 1);
+        assert_eq!(
+            total_state(&proxy),
+            (0, 0),
+            "no total reservation while the body stalls"
+        );
+        // ... so the single total slot is still free for a real request.
+        let r = reqwest::Client::new()
+            .post(format!("{gw}/api/instances/discover"))
+            .header("cf-connecting-ip", "8.8.8.8")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(ip_in_flight(&proxy, "7.7.7.7"), 1, "still stalled");
         // Read until the status line is in; the client keeps the connection open and stalls.
         let mut out = Vec::new();
         let mut buf = [0u8; 1024];
@@ -1097,9 +1236,147 @@ mod tests {
         .expect("a response well before the client gives up");
         let line = String::from_utf8_lossy(&out);
         assert!(line.starts_with("HTTP/1.1 408"), "{line}");
-        assert!(hits.lock().unwrap().is_empty(), "nothing forwarded");
-        let t = proxy.total.lock().unwrap();
-        assert_eq!((t.hits.len(), t.in_flight), (0, 0), "reservation released");
+        assert_eq!(
+            *hits.lock().unwrap(),
+            vec!["/api/instances/discover".to_string()],
+            "the stalled request was never forwarded"
+        );
+        assert_eq!(total_state(&proxy), (1, 0), "only the accepted request was charged");
+        assert_eq!(ip_in_flight(&proxy, "7.7.7.7"), 0);
+        assert_eq!(proxy.slots.available_permits(), MAX_IN_FLIGHT, "permits released");
+    }
+
+    /// One key can hold at most MAX_IP_IN_FLIGHT requests at once; the next gets 429 without
+    /// being charged, while other keys are still admitted. Disconnecting releases the permits.
+    #[tokio::test]
+    async fn per_ip_in_flight_cap_refuses_the_ninth_stalled_body() {
+        let (up, _) = scripted().await;
+        let proxy = InstanceProxy::new(open(100, 100), &up).unwrap();
+        let gw = serve(routes(proxy.clone())).await;
+        let mut conns = Vec::new();
+        for _ in 0..MAX_IP_IN_FLIGHT {
+            conns.push(stalled(&gw, "6.6.6.6").await);
+        }
+        wait_until("eight stalled bodies are admitted", || {
+            ip_in_flight(&proxy, "6.6.6.6") == MAX_IP_IN_FLIGHT
+        })
+        .await;
+        let http = reqwest::Client::new();
+        let call = |ip: &'static str| {
+            http.post(format!("{gw}/api/instances/discover"))
+                .header("cf-connecting-ip", ip)
+                .body("{}")
+                .send()
+        };
+        let r = call("6.6.6.6").await.unwrap();
+        assert_eq!(r.status(), 429);
+        assert_eq!(r.headers()["retry-after"], "1");
+        assert_eq!(
+            ip_charged(&proxy, "6.6.6.6"),
+            u64::from(MAX_IP_IN_FLIGHT),
+            "9th not charged"
+        );
+        assert_eq!(
+            call("6.6.6.7").await.unwrap().status(),
+            200,
+            "other keys still admitted"
+        );
+        assert_eq!(total_state(&proxy), (1, 0), "stalled bodies hold no total slot");
+        drop(conns);
+        wait_until("disconnects release the permits", || {
+            ip_in_flight(&proxy, "6.6.6.6") == 0 && proxy.slots.available_permits() == MAX_IN_FLIGHT
+        })
+        .await;
+        assert_eq!(call("6.6.6.6").await.unwrap().status(), 200);
+    }
+
+    /// With every global permit taken, a request gets 429 `Retry-After: 1` and nothing is
+    /// charged; once permits free up it is admitted.
+    #[tokio::test]
+    async fn global_in_flight_cap_refuses_without_charging() {
+        let (up, _) = scripted().await;
+        let proxy = InstanceProxy::new(open(100, 100), &up).unwrap();
+        let gw = serve(routes(proxy.clone())).await;
+        let http = reqwest::Client::new();
+        let call = || {
+            http.post(format!("{gw}/api/instances/discover"))
+                .header("cf-connecting-ip", "5.5.5.5")
+                .body("{}")
+                .send()
+        };
+        let held = proxy.slots.try_acquire_many(MAX_IN_FLIGHT as u32).unwrap();
+        let r = call().await.unwrap();
+        assert_eq!(r.status(), 429);
+        assert_eq!(r.headers()["retry-after"], "1");
+        assert_eq!((ip_charged(&proxy, "5.5.5.5"), ip_in_flight(&proxy, "5.5.5.5")), (0, 0));
+        assert_eq!(total_state(&proxy), (0, 0));
+        drop(held);
+        assert_eq!(call().await.unwrap().status(), 200);
+        assert_eq!(ip_charged(&proxy, "5.5.5.5"), 1);
+    }
+
+    /// A request aborted mid-upstream-call (its task dropped) releases its in-flight permits
+    /// and its total reservation, without charging the total.
+    #[tokio::test]
+    async fn aborted_request_releases_permits_and_reservation() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        async fn park(State(hits): State<Arc<AtomicUsize>>) -> Response {
+            hits.fetch_add(1, SeqCst);
+            std::future::pending::<Response>().await
+        }
+        let hits = Arc::new(AtomicUsize::new(0));
+        let upstream = serve(Router::new().route("/{*rest}", any(park)).with_state(hits.clone())).await;
+        let proxy = InstanceProxy::new(open(100, 100), &upstream).unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/instances/discover")
+            .header("cf-connecting-ip", "4.4.4.4")
+            .body(Body::from("{}"))
+            .unwrap();
+        let task = tokio::spawn(forward(State(proxy.clone()), req, "discover"));
+        wait_until("the request is parked upstream", || hits.load(SeqCst) == 1).await;
+        assert_eq!(proxy.slots.available_permits(), MAX_IN_FLIGHT - 1);
+        assert_eq!(ip_in_flight(&proxy, "4.4.4.4"), 1);
+        assert_eq!(total_state(&proxy), (0, 1), "reserved while upstream works");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(proxy.slots.available_permits(), MAX_IN_FLIGHT);
+        assert_eq!(ip_in_flight(&proxy, "4.4.4.4"), 0);
+        assert_eq!(total_state(&proxy), (0, 0), "released, not charged");
+    }
+
+    fn poison<T>(m: &Mutex<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = m.lock().unwrap();
+            panic!("poisoning the lock on purpose");
+        }));
+        assert!(m.is_poisoned());
+    }
+
+    /// A panic while a limiter lock was held does not take the proxy down: both limiters
+    /// keep working (and keep limiting) on the recovered state.
+    #[tokio::test]
+    async fn poisoned_limiter_locks_are_recovered() {
+        let (up, _) = scripted().await;
+        let proxy = InstanceProxy::new(open(2, 3), &up).unwrap();
+        poison(&proxy.per_ip);
+        poison(&proxy.total);
+        let gw = serve(routes(proxy.clone())).await;
+        let http = reqwest::Client::new();
+        let call = |ip: &'static str| {
+            http.post(format!("{gw}/api/instances/discover"))
+                .header("cf-connecting-ip", ip)
+                .body("{}")
+                .send()
+        };
+        assert_eq!(call("3.3.3.3").await.unwrap().status(), 200);
+        assert_eq!(call("3.3.3.3").await.unwrap().status(), 200);
+        assert_eq!(call("3.3.3.3").await.unwrap().status(), 429, "per-IP still enforced");
+        assert_eq!(call("3.3.3.4").await.unwrap().status(), 200);
+        assert_eq!(call("3.3.3.5").await.unwrap().status(), 429, "total still enforced");
+        assert_eq!(total_state(&proxy), (3, 0));
+        assert_eq!(ip_in_flight(&proxy, "3.3.3.3"), 0);
+        assert_eq!(proxy.slots.available_permits(), MAX_IN_FLIGHT);
     }
 
     #[tokio::test]
