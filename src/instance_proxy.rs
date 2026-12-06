@@ -148,6 +148,8 @@ pub struct InstanceProxy {
     per_ip: Mutex<IpWindow>,
     /// Accepted forwards in the current window, for the total limit (see the module doc).
     total: Mutex<TotalWindow>,
+    /// Deadline for receiving the whole request body (`BODY_READ_TIMEOUT` by default).
+    body_read_timeout: Duration,
 }
 
 /// The `inst:all` rolling-window counter. A slot is *reserved* at admission (in-flight
@@ -292,6 +294,7 @@ impl InstanceProxy {
             client,
             per_ip: Mutex::new(IpWindow::new(MAX_IP_KEYS)),
             total: Mutex::new(TotalWindow::default()),
+            body_read_timeout: BODY_READ_TIMEOUT,
         }))
     }
 
@@ -367,10 +370,10 @@ pub(crate) fn forwarded_headers(incoming: &HeaderMap) -> HeaderMap {
     out
 }
 
-/// The request body, at most `MAX_BODY` bytes, read within `BODY_READ_TIMEOUT`:
+/// The request body, at most `MAX_BODY` bytes, read within `deadline`:
 /// 413 `payload_too_large` over the limit (counted as it streams, chunked or not), 408 `request_timeout`
 /// when the client is too slow, 400 `bad_request_body` for any other read failure.
-async fn read_body(body: Body) -> Result<Bytes, Response> {
+async fn read_body(body: Body, deadline: Duration) -> Result<Bytes, Response> {
     let too_large = || json_err(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
     let read = async {
         let mut stream = body.into_data_stream();
@@ -384,7 +387,7 @@ async fn read_body(body: Body) -> Result<Bytes, Response> {
         }
         Ok(Bytes::from(buf))
     };
-    match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
+    match tokio::time::timeout(deadline, read).await {
         Ok(r) => r,
         Err(_) => Err(json_err(StatusCode::REQUEST_TIMEOUT, "request_timeout")),
     }
@@ -404,7 +407,7 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
             return r;
         }
     };
-    let body = match read_body(body).await {
+    let body = match read_body(body, s.body_read_timeout).await {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -918,18 +921,112 @@ mod tests {
         let chunk = 64 * 1024;
         let n = MAX_BODY / chunk;
         // Exactly 2 MiB without a content-length is accepted.
-        let b = read_body(chunked(&vec![chunk; n])).await.unwrap();
+        let d = BODY_READ_TIMEOUT;
+        let b = read_body(chunked(&vec![chunk; n]), d).await.unwrap();
         assert_eq!(b.len(), MAX_BODY);
         // One byte more is 413.
         let mut sizes = vec![chunk; n];
         sizes.push(1);
-        assert_eq!(read_body(chunked(&sizes)).await.unwrap_err().status(), 413);
+        assert_eq!(read_body(chunked(&sizes), d).await.unwrap_err().status(), 413);
         // A broken stream is 400, not 413.
         let broken = Body::from_stream(futures::stream::iter(vec![
             Ok(Bytes::from_static(b"{")),
             Err(std::io::Error::other("reset")),
         ]));
-        assert_eq!(read_body(broken).await.unwrap_err().status(), 400);
+        assert_eq!(read_body(broken, d).await.unwrap_err().status(), 400);
+    }
+
+    /// A client that declares a body, sends part of it and stalls gets 408 once the
+    /// (shortened) deadline passes, and its reservation does not charge the total.
+    #[tokio::test]
+    async fn stalled_request_body_times_out_with_408() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (up, hits) = scripted().await;
+        let mut proxy = InstanceProxy::new(open(100, 1), &up).unwrap();
+        Arc::get_mut(&mut proxy).unwrap().body_read_timeout = Duration::from_millis(200);
+        let gw = serve(routes(proxy.clone())).await;
+        let addr = gw.trim_start_matches("http://");
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /api/instances/register HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+             Content-Length: 100\r\n\r\n{{\"partial\":"
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        // Read until the status line is in; the client keeps the connection open and stalls.
+        let mut out = Vec::new();
+        let mut buf = [0u8; 1024];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !out.windows(2).any(|w| w == b"\r\n") {
+                let n = s.read(&mut buf).await.unwrap();
+                assert!(n > 0, "connection closed before a response");
+                out.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("a response well before the client gives up");
+        let line = String::from_utf8_lossy(&out);
+        assert!(line.starts_with("HTTP/1.1 408"), "{line}");
+        assert!(hits.lock().unwrap().is_empty(), "nothing forwarded");
+        let t = proxy.total.lock().unwrap();
+        assert_eq!((t.hits.len(), t.in_flight), (0, 0), "reservation released");
+    }
+
+    #[tokio::test]
+    async fn upstream_5xx_unreachable_and_too_large_do_not_charge_the_total() {
+        let (up, _) = scripted().await;
+        let proxy = InstanceProxy::new(open(100, 1), &up).unwrap();
+        let gw = serve(routes(proxy.clone())).await;
+        let http = reqwest::Client::new();
+        let call = |route: &'static str| http.post(format!("{gw}/api/instances/{route}")).body("{}").send();
+        for _ in 0..3 {
+            assert_eq!(call("inbox").await.unwrap().status(), 500);
+            assert_eq!(call("tasks/status").await.unwrap().status(), 502);
+        }
+        {
+            let t = proxy.total.lock().unwrap();
+            assert_eq!((t.hits.len(), t.in_flight), (0, 0));
+        }
+        // The single slot is still there; one accepted request uses it up.
+        assert_eq!(call("discover").await.unwrap().status(), 200);
+        assert_eq!(call("discover").await.unwrap().status(), 429);
+
+        let dead = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let proxy = InstanceProxy::new(open(100, 1), &format!("http://{dead}")).unwrap();
+        let gw = serve(routes(proxy.clone())).await;
+        for _ in 0..3 {
+            let r = http
+                .post(format!("{gw}/api/instances/register"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 502, "unreachable, never 429");
+        }
+        let t = proxy.total.lock().unwrap();
+        assert_eq!((t.hits.len(), t.in_flight), (0, 0));
+    }
+
+    #[test]
+    fn total_window_reserves_commits_and_releases() {
+        let mut w = TotalWindow::default();
+        assert!(w.reserve(2, 100).is_ok());
+        assert!(w.reserve(2, 100).is_ok());
+        // Two in flight: the third is refused even though nothing is committed yet.
+        assert_eq!(w.reserve(2, 100), Err(1));
+        w.release();
+        assert!(w.reserve(2, 100).is_ok(), "a released slot is free again");
+        w.commit(100);
+        w.commit(110);
+        assert_eq!((w.hits.len(), w.in_flight), (2, 0));
+        // Full of committed hits: wait for the oldest to expire.
+        assert_eq!(w.reserve(2, 120), Err(WINDOW_SECS - 20));
+        assert!(w.reserve(2, 100 + WINDOW_SECS).is_ok(), "oldest expired");
+        assert_eq!(w.hits.len(), 1);
+        // limit 0 refuses everything for a full window.
+        assert_eq!(TotalWindow::default().reserve(0, 5), Err(WINDOW_SECS));
     }
 
     #[test]
