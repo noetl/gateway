@@ -34,7 +34,9 @@
 //!     to the socket peer. Unset, every caller behind a proxy shares the proxy's socket-peer
 //!     bucket (a startup warning says so).
 //! * Bodies over 2 MiB are refused (413) before anything is sent (a task result may be 1 MiB,
-//!   plus the envelope). The upstream timeout is 35 s, above the server's 25 s inbox long-poll.
+//!   plus the envelope), counted as the body streams in (with or without `content-length`). The whole
+//!   body must arrive within 15 s (else 408 `request_timeout`); other read failures are 400
+//!   `bad_request_body`. The upstream timeout is 35 s, above the server's 25 s inbox long-poll.
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
@@ -42,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{
-    body::{to_bytes, Body, Bytes},
+    body::{Body, Bytes},
     extract::{ConnectInfo, Request, State},
     http::{
         header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER},
@@ -52,6 +54,7 @@ use axum::{
     routing::post,
     Router,
 };
+use futures::StreamExt;
 use serde_json::json;
 
 use crate::guest::{client_ip, now_secs, Limiter};
@@ -59,6 +62,8 @@ use crate::guest::{client_ip, now_secs, Limiter};
 pub const ENABLE_ENV: &str = "GATEWAY_INSTANCE_PROXY";
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(35);
+/// Deadline for receiving the whole request body (slow-body clients get 408).
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// The rate-limit window, as for guest sessions.
 const WINDOW_SECS: u64 = 3600;
 
@@ -243,6 +248,29 @@ pub(crate) fn forwarded_headers(incoming: &HeaderMap) -> HeaderMap {
     out
 }
 
+/// The request body, at most `MAX_BODY` bytes, read within `BODY_READ_TIMEOUT`:
+/// 413 `payload_too_large` over the limit (counted as it streams, chunked or not), 408 `request_timeout`
+/// when the client is too slow, 400 `bad_request_body` for any other read failure.
+async fn read_body(body: Body) -> Result<Bytes, Response> {
+    let too_large = || json_err(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    let read = async {
+        let mut stream = body.into_data_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| json_err(StatusCode::BAD_REQUEST, "bad_request_body"))?;
+            if buf.len() + chunk.len() > MAX_BODY {
+                return Err(too_large());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(Bytes::from(buf))
+    };
+    match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
+        Ok(r) => r,
+        Err(_) => Err(json_err(StatusCode::REQUEST_TIMEOUT, "request_timeout")),
+    }
+}
+
 async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'static str) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let (parts, body) = req.into_parts();
@@ -254,9 +282,9 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
         }
         return r;
     }
-    let body: Bytes = match to_bytes(body, MAX_BODY).await {
+    let body = match read_body(body).await {
         Ok(b) => b,
-        Err(_) => return json_err(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+        Err(r) => return r,
     };
     let res = match s
         .client
