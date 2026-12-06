@@ -27,11 +27,17 @@
 //!     total, so one source cannot lock every instance out by spraying garbage; its own
 //!     per-IP limit bounds it instead. Because the charge happens after the upstream answers,
 //!     concurrent in-flight requests may overshoot the total by at most their number.
+//!   - **Client IP.** With `GATEWAY_CLIENT_IP_HEADER` set, the gateway must only be
+//!     reachable through a trusted proxy that sets or overwrites that header; otherwise a
+//!     client picks its own per-IP bucket. The value (last list entry, as for guest sessions)
+//!     is used only if it parses as an IP address, in canonical form; anything else falls back
+//!     to the socket peer. Unset, every caller behind a proxy shares the proxy's socket-peer
+//!     bucket (a startup warning says so).
 //! * Bodies over 2 MiB are refused (413) before anything is sent (a task result may be 1 MiB,
 //!   plus the envelope). The upstream timeout is 35 s, above the server's 25 s inbox long-poll.
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -160,6 +166,13 @@ impl InstanceProxy {
             .timeout(UPSTREAM_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        if config.ip_header.is_none() {
+            tracing::warn!(
+                "Instance proxy: GATEWAY_CLIENT_IP_HEADER is unset, so the per-IP limit keys on the \
+                 socket peer. Behind a proxy or load balancer every caller shares that one bucket; \
+                 set it to the header your trusted proxy sets/overwrites with the client IP."
+            );
+        }
         Ok(Arc::new(Self {
             config,
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -209,6 +222,16 @@ fn json_err(status: StatusCode, error: &str) -> Response {
         .into_response()
 }
 
+/// The per-IP limiter key: the same entry `guest::client_ip` picks from the trusted header,
+/// but only if it parses as an IP address (and in canonical form); anything else falls back
+/// to the socket peer, so arbitrary header strings cannot mint unbounded distinct keys.
+pub(crate) fn limiter_ip(ip_header: Option<&HeaderName>, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    match client_ip(ip_header, headers, peer).parse::<IpAddr>() {
+        Ok(ip) => ip.to_string(),
+        Err(_) => peer.map(|p| p.ip().to_string()).unwrap_or_else(|| "unknown".into()),
+    }
+}
+
 /// The only request header that reaches the server.
 pub(crate) fn forwarded_headers(incoming: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
@@ -223,7 +246,7 @@ pub(crate) fn forwarded_headers(incoming: &HeaderMap) -> HeaderMap {
 async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'static str) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let (parts, body) = req.into_parts();
-    let ip = client_ip(s.config.ip_header.as_ref(), &parts.headers, peer);
+    let ip = limiter_ip(s.config.ip_header.as_ref(), &parts.headers, peer);
     if let Err(wait) = s.admit(&ip, now_secs()) {
         let mut r = json_err(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
         if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
