@@ -88,7 +88,8 @@
 //!   streamed with a hard cap, never buffered unbounded. Upstream 5xx bodies never reach the
 //!   public: the status passes through with a generic `{"error":"upstream_error"}`. Such a
 //!   body is never read, and only the status and route are logged (no upstream content in
-//!   the log). 2xx and 4xx bodies pass through unchanged. Of the upstream
+//!   the log). Redirects are never followed: an upstream 3xx becomes 502
+//!   `upstream_redirect` (not charged to the total). 2xx and 4xx bodies pass through unchanged. Of the upstream
 //!   headers only `content-type` is relayed; the gateway adds `cache-control: no-store` and
 //!   `x-content-type-options: nosniff`.
 
@@ -708,6 +709,12 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
         tracing::warn!(route, status = status.as_u16(), "instance proxy: upstream error");
         return json_err(status, "upstream_error");
     }
+    if status.is_redirection() {
+        // Redirects are not followed and `location` is not relayed, so a 3xx is useless to
+        // the caller: a bad gateway answer that does not charge the total.
+        tracing::warn!(route, status = status.as_u16(), "instance proxy: upstream redirect");
+        return json_err(StatusCode::BAD_GATEWAY, "upstream_redirect");
+    }
     let mut out = Response::builder()
         .status(status)
         .header(CACHE_CONTROL, "no-store")
@@ -999,7 +1006,7 @@ mod tests {
                 )
                     .into_response(),
                 "/api/instances/enroll" => (
-                    StatusCode::FOUND,
+                    StatusCode::OK,
                     [
                         ("location", "/api/instances/discover"),
                         ("set-cookie", "sid=upstream; Path=/"),
@@ -1008,6 +1015,12 @@ mod tests {
                         ("x-internal", "db-host-7"),
                         ("content-type", "application/json"),
                     ],
+                    r#"{"enrolled":true}"#,
+                )
+                    .into_response(),
+                "/api/instances/deregister" => (
+                    StatusCode::FOUND,
+                    [("location", "/api/instances/discover")],
                     r#"{"moved":true}"#,
                 )
                     .into_response(),
@@ -1060,7 +1073,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn response_headers_dropped_and_redirects_not_followed() {
+    async fn upstream_response_headers_dropped() {
         let (up, hits) = scripted().await;
         let gw = serve(routes(InstanceProxy::new(open(100, 100), &up).unwrap())).await;
         let r = no_redirects()
@@ -1069,7 +1082,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status(), 302, "3xx relayed, not followed");
+        assert_eq!(r.status(), 200);
         for h in [
             "location",
             "set-cookie",
@@ -1095,8 +1108,40 @@ mod tests {
                 "x-content-type-options"
             ]
         );
-        assert_eq!(r.text().await.unwrap(), r#"{"moved":true}"#);
+        assert_eq!(r.text().await.unwrap(), r#"{"enrolled":true}"#);
         assert_eq!(*hits.lock().unwrap(), vec!["/api/instances/enroll".to_string()]);
+    }
+
+    /// An upstream 3xx is neither followed nor relayed: 502 `upstream_redirect`, no
+    /// `location`, and the total reservation is released, not charged.
+    #[tokio::test]
+    async fn upstream_redirect_is_502_and_not_charged() {
+        let (up, hits) = scripted().await;
+        let proxy = InstanceProxy::new(open(100, 1), &up).unwrap();
+        let gw = serve(routes(proxy.clone())).await;
+        let http = no_redirects();
+        for _ in 0..3 {
+            let r = http
+                .post(format!("{gw}/api/instances/deregister"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 502);
+            assert!(r.headers().get("location").is_none());
+            let v: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(v["error"], "upstream_redirect");
+        }
+        assert_eq!(total_state(&proxy), (0, 0), "redirects do not charge the total");
+        assert_eq!(hits.lock().unwrap().len(), 3, "each went upstream once, none followed");
+        // The single total slot is still free.
+        let r = http
+            .post(format!("{gw}/api/instances/discover"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
     }
 
     #[tokio::test]
