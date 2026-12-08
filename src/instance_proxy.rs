@@ -73,8 +73,10 @@
 //!     bucket (a startup warning says so).
 //! * Bodies over 2 MiB are refused (413) before anything is sent (a task result may be 1 MiB,
 //!   plus the envelope), counted as the body streams in (with or without `content-length`). The whole
-//!   body must arrive within 15 s (else 408 `request_timeout`); other read failures are 400
-//!   `bad_request_body`. The upstream timeout is 35 s, above the server's 25 s inbox long-poll.
+//!   body must arrive within 5 s (else 408 `request_timeout`); other read failures are 400
+//!   `bad_request_body`. Any body failure (408, 413, 400) charges the source 10 extra per-IP
+//!   hits (never past its limit), so a slow-loris source burns its own quota within a few
+//!   dozen attempts instead of holding permits all hour. The upstream timeout is 35 s, above the server's 25 s inbox long-poll.
 //! * Upstream responses over 4 MiB are not relayed (502 `upstream_too_large`); the body is
 //!   streamed with a hard cap, never buffered unbounded. Upstream 5xx bodies never reach the
 //!   public: the status passes through with a generic `{"error":"upstream_error"}`. At most
@@ -110,8 +112,12 @@ pub const MAX_UPSTREAM_BODY: usize = 4 * 1024 * 1024;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(35);
 /// Of an upstream 5xx body, at most this much is read (for the log line).
 const LOG_PREFIX_BYTES: usize = 1024;
-/// Deadline for receiving the whole request body (slow-body clients get 408).
-const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Deadline for receiving the whole request body (slow-body clients get 408). Signed
+/// envelopes are small; a legitimate client sends one well within this.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Extra per-IP hits charged when the request body fails (408, 413, 400), so a source that
+/// stalls or sends garbage bodies burns its own hourly quota quickly.
+const BODY_FAILURE_PENALTY: u32 = 10;
 /// The rate-limit window, as for guest sessions.
 const WINDOW_SECS: u64 = 3600;
 /// Hard cap on per-IP limiter keys tracked at once.
@@ -413,6 +419,18 @@ impl IpWindow {
         Ok(started)
     }
 
+    /// Charge `key` up to `extra` more hits in the current sub-window, never past `limit`
+    /// in the span. Unknown keys are ignored (an admitted request's key is never evicted).
+    fn penalize(&mut self, key: &str, extra: u32, limit: usize, now: u64) {
+        if let Some(st) = self.keys.get_mut(key) {
+            st.advance(now);
+            let room = (limit as u64).saturating_sub(st.sum());
+            let add = u32::try_from(room.min(u64::from(extra))).unwrap_or(extra);
+            let c = &mut st.counts[IpState::slot(st.head)];
+            *c = c.saturating_add(add);
+        }
+    }
+
     /// A request from `key` that [`IpWindow::start`] admitted is done.
     fn finish(&mut self, key: &str) {
         if let Some(st) = self.keys.get_mut(key) {
@@ -620,7 +638,16 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
     };
     let body = match read_body(body, s.body_read_timeout).await {
         Ok(b) => b,
-        Err(r) => return r,
+        Err(r) => {
+            // Stalling or broken bodies cost the source extra hits (see the module doc).
+            s.per_ip.lock().unwrap_or_else(|e| e.into_inner()).penalize(
+                &ip,
+                BODY_FAILURE_PENALTY,
+                s.config.per_ip,
+                s.now(),
+            );
+            return r;
+        }
     };
     let reservation = match s.reserve_total(s.now()) {
         Ok(r) => r,
@@ -1295,6 +1322,12 @@ mod tests {
             "the stalled request was never forwarded"
         );
         assert_eq!(total_state(&proxy), (1, 0), "only the accepted request was charged");
+        assert_eq!(
+            ip_charged(&proxy, "7.7.7.7"),
+            1 + u64::from(BODY_FAILURE_PENALTY),
+            "the 408 costs the stalling source extra hits"
+        );
+        assert_eq!(ip_charged(&proxy, "8.8.8.8"), 1);
         assert_eq!(ip_in_flight(&proxy, "7.7.7.7"), 0);
         assert_eq!(proxy.slots.available_permits(), MAX_IN_FLIGHT, "permits released");
     }
@@ -1559,6 +1592,22 @@ mod tests {
         // Known keys keep their counts; limit 0 refuses without storing anything.
         assert_eq!(w.admit("z", 0, 60), Err(WINDOW_SECS));
         assert!(!w.keys.contains_key("z"));
+    }
+
+    /// The body-failure penalty adds hits to the current span, capped at the limit, and only
+    /// to keys already tracked.
+    #[test]
+    fn body_failure_penalty_is_capped_by_the_limit() {
+        let mut w = IpWindow::new(10);
+        assert!(w.admit("a", 100, 0).is_ok());
+        w.penalize("a", BODY_FAILURE_PENALTY, 100, 0);
+        assert_eq!(w.keys["a"].sum(), 1 + u64::from(BODY_FAILURE_PENALTY));
+        assert!(w.admit("b", 5, 0).is_ok());
+        w.penalize("b", BODY_FAILURE_PENALTY, 5, 0);
+        assert_eq!(w.keys["b"].sum(), 5, "capped at the limit");
+        assert!(w.admit("b", 5, 0).is_err(), "and now limited");
+        w.penalize("unknown", BODY_FAILURE_PENALTY, 5, 0);
+        assert!(!w.keys.contains_key("unknown"));
     }
 
     /// Churning through many new keys pays one O(n) eviction pass per tenth of the table,
