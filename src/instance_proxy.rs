@@ -86,8 +86,9 @@
 //!   dozen attempts instead of holding permits all hour. The upstream timeout is 35 s, above the server's 25 s inbox long-poll.
 //! * Upstream responses over 4 MiB are not relayed (502 `upstream_too_large`); the body is
 //!   streamed with a hard cap, never buffered unbounded. Upstream 5xx bodies never reach the
-//!   public: the status passes through with a generic `{"error":"upstream_error"}`. At most
-//!   the first 1 KiB of such a body is read, and a short prefix of it is logged. 2xx and 4xx bodies pass through unchanged. Of the upstream
+//!   public: the status passes through with a generic `{"error":"upstream_error"}`. Such a
+//!   body is never read, and only the status and route are logged (no upstream content in
+//!   the log). 2xx and 4xx bodies pass through unchanged. Of the upstream
 //!   headers only `content-type` is relayed; the gateway adds `cache-control: no-store` and
 //!   `x-content-type-options: nosniff`.
 
@@ -117,8 +118,6 @@ pub const MAX_BODY: usize = 2 * 1024 * 1024;
 /// Hard cap on an upstream response body relayed to the public (502 beyond it).
 pub const MAX_UPSTREAM_BODY: usize = 4 * 1024 * 1024;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(35);
-/// Of an upstream 5xx body, at most this much is read (for the log line).
-const LOG_PREFIX_BYTES: usize = 1024;
 /// Deadline for receiving the whole request body (slow-body clients get 408). Signed
 /// envelopes are small; a legitimate client sends one well within this.
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -704,11 +703,9 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
     };
     let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     if status.is_server_error() {
-        // Never relay server internals to the public; log a short prefix (read no more than
-        // that), no headers.
-        let head = read_prefix(res, LOG_PREFIX_BYTES).await;
-        let prefix: String = String::from_utf8_lossy(&head).chars().take(200).collect();
-        tracing::warn!(route, status = status.as_u16(), body_prefix = %prefix, "instance proxy: upstream error");
+        // Never relay server internals to the public, and never copy them into the log
+        // (stack details, log injection): status and route only. The body is not read.
+        tracing::warn!(route, status = status.as_u16(), "instance proxy: upstream error");
         return json_err(status, "upstream_error");
     }
     let mut out = Response::builder()
@@ -737,19 +734,6 @@ async fn forward(State(s): State<Arc<InstanceProxy>>, req: Request, route: &'sta
         }
         Err(_) => json_err(StatusCode::BAD_GATEWAY, "bad_upstream_response"),
     }
-}
-
-/// At most the first `max` bytes of an upstream body, for logging; the rest is never read
-/// (a read error just ends the prefix early).
-async fn read_prefix(mut res: reqwest::Response, max: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    while buf.len() < max {
-        match res.chunk().await {
-            Ok(Some(chunk)) => buf.extend_from_slice(&chunk[..chunk.len().min(max - buf.len())]),
-            _ => break,
-        }
-    }
-    buf
 }
 
 /// The upstream body, at most `MAX_UPSTREAM_BODY` bytes: 502 `upstream_too_large` beyond it
@@ -1027,7 +1011,7 @@ mod tests {
                     r#"{"moved":true}"#,
                 )
                     .into_response(),
-                // A 5xx whose body never ends: only a prefix may be read.
+                // A 5xx whose body never ends: it must not be read.
                 "/api/instances/tasks/submit" => (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Body::from_stream(futures::stream::repeat_with(|| {
@@ -1205,7 +1189,7 @@ mod tests {
         assert_eq!(r.status(), 500);
         assert!(r.headers().get("x-internal").is_none());
         assert_eq!(r.text().await.unwrap(), r#"{"error":"upstream_error"}"#);
-        // A 5xx body is never read past its log prefix, even if it never ends.
+        // A 5xx body is never read, even if it never ends.
         let r = tokio::time::timeout(
             Duration::from_secs(10),
             http.post(format!("{gw}/api/instances/tasks/submit")).body("{}").send(),
@@ -1225,6 +1209,50 @@ mod tests {
             assert_eq!(r.status(), 502, "{route}");
             let v: serde_json::Value = r.json().await.unwrap();
             assert_eq!(v["error"], "upstream_too_large", "{route}");
+        }
+    }
+
+    /// A log sink for one test thread.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An upstream 5xx is logged with its status and route only: none of its body (or
+    /// headers) reaches the log.
+    #[tokio::test]
+    async fn upstream_5xx_body_is_not_logged() {
+        let (up, _) = scripted().await;
+        let proxy = InstanceProxy::new(open(100, 100), &up).unwrap();
+        let logs = LogCapture::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || sink.clone())
+            .finish();
+        // Thread-local: the test runtime is single-threaded, so `forward` logs here.
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/instances/inbox")
+            .body(Body::from("{}"))
+            .unwrap();
+        let r = forward(State(proxy), req, "inbox").await;
+        assert_eq!(r.status(), 500);
+        let out = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("instance proxy: upstream error"), "{out}");
+        assert!(out.contains("status=500") && out.contains("route=\"inbox\""), "{out}");
+        for leak in ["panic", "secret_internals", "xxxx", "db-host-7"] {
+            assert!(!out.contains(leak), "{leak} leaked into the log: {out}");
         }
     }
 
