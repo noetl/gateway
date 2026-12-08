@@ -56,9 +56,11 @@
 //!     is charged, not even the per-IP rate. Both must be positive integers; a bad value or
 //!     0 fails startup (as does a per-IP or total limit of 0).
 //!   - **Memory budget.** Each permit buffers at most a 2 MiB request plus a 4 MiB
-//!     response, so the worst case is `GATEWAY_INSTANCE_MAX_INFLIGHT` × 6 MiB (768 MiB at
-//!     the default 128), and one key at most 4 × 6 MiB = 24 MiB. Size the global cap from
-//!     the pod's memory limit (budget ÷ 6 MiB, e.g. 512 MiB → 85) rather than relying on the
+//!     response, and growth by doubling can double the capacity held, so budget up to 12 MiB per
+//!     permit: `GATEWAY_INSTANCE_MAX_INFLIGHT` × 12 MiB (about 1.5 GiB at the default 128),
+//!     one key at most 4 × 12 MiB = 48 MiB. Buffered responses are not counted after the
+//!     handler returns. Size the global cap from
+//!     the pod's memory limit (budget ÷ 12 MiB, e.g. 512 MiB → 42) rather than relying on the
 //!     hourly limits. Filling every permit takes at least global ÷ per-key distinct keys (32
 //!     at the defaults), each burning 10 hits of its own quota per stalled body (see below).
 //!   - The **total** limit is *reserved* atomically once the body has arrived, right before
