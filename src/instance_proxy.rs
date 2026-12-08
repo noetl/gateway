@@ -41,11 +41,12 @@
 //!     between 60 and 61 minutes. `Retry-After` is the time until the oldest counted minute
 //!     leaves the span.
 //!   - At most 20 000 keys are tracked. Idle keys (nothing counted any more) are swept at
-//!     most once per 30 s. If the table is still full, a new key is **not** refused: the
-//!     least-recently-seen tenth of the keys is evicted (at most once per 30 s; in between,
-//!     the single least-recently-seen key). An attacker churning through keys therefore
-//!     cannot lock new instances out, and an evicted key only loses its own count, which the
-//!     total limit still backstops.
+//!     most once per 30 s. If the table is still full, a new key is **not** refused: a tenth
+//!     of the keys is evicted in one pass, so the O(n) pass is paid once per ~2 000 new keys.
+//!     Victims are the keys with the lowest count in the current hour, then the least
+//!     recently seen: heavy hitters keep their history (and stay limited) while an attacker
+//!     churns through cold keys, and new instances are never locked out. An evicted key
+//!     only loses its own (low) count, which the total limit still backstops.
 //!   - All limiter time is monotonic (seconds since the proxy started), so wall-clock steps
 //!     cannot stall sweeps or stretch windows.
 //!   - **Concurrency.** At most 256 requests are handled at once in total and at most 8
@@ -115,7 +116,7 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WINDOW_SECS: u64 = 3600;
 /// Hard cap on per-IP limiter keys tracked at once.
 const MAX_IP_KEYS: usize = 20_000;
-/// Idle per-IP keys are swept (and a tenth of a full table evicted) at most this often.
+/// Idle per-IP keys are swept at most this often.
 const PRUNE_EVERY_SECS: u64 = 30;
 /// Length of one per-IP sub-window.
 const SUB_SECS: u64 = 60;
@@ -303,6 +304,12 @@ impl IpState {
         ((oldest + SUBS) * SUB_SECS).saturating_sub(now).max(1)
     }
 
+    /// Admitted requests within `now`'s span, without advancing the ring.
+    fn count_at(&self, now: u64) -> u64 {
+        let first = (now / SUB_SECS).max(self.head).saturating_sub(SUBS - 1);
+        (first..=self.head).map(|s| u64::from(self.counts[Self::slot(s)])).sum()
+    }
+
     /// Nothing in flight and nothing counted any more (every sub-window it touched has left
     /// the span).
     fn is_idle(&self, now: u64) -> bool {
@@ -316,8 +323,9 @@ struct IpWindow {
     max_keys: usize,
     /// When idle keys were last swept (`None`: never).
     last_prune: Option<u64>,
-    /// When a tenth of a full table was last evicted (`None`: never).
-    last_bulk_evict: Option<u64>,
+    /// Eviction passes over the table so far (to pin their amortized cost in tests).
+    #[cfg(test)]
+    evict_passes: usize,
 }
 
 fn due(last: Option<u64>, now: u64) -> bool {
@@ -330,7 +338,8 @@ impl IpWindow {
             keys: HashMap::new(),
             max_keys,
             last_prune: None,
-            last_bulk_evict: None,
+            #[cfg(test)]
+            evict_passes: 0,
         }
     }
 
@@ -342,29 +351,32 @@ impl IpWindow {
         }
     }
 
-    /// Make room for one new key when the table is full: evict the least-recently-seen tenth
-    /// (at most once per `PRUNE_EVERY_SECS`), otherwise the single least-recently-seen key.
-    /// Keys with requests in flight are never evicted. If every key has one (at most
-    /// `MAX_IN_FLIGHT` keys can), the table briefly grows past `max_keys` by that much.
+    /// Make room for new keys when the table is full: evict a tenth of it in one O(n) pass,
+    /// so the pass is amortized over the next `max_keys / EVICT_DIVISOR` new keys. Victims
+    /// are the keys with the lowest count in the current span, then the least recently seen,
+    /// so heavy hitters keep their rate history and only cold or low-count keys are dropped.
+    /// Keys with requests in flight are never evicted. If every key has one (at most the
+    /// global in-flight cap can), the table briefly grows past `max_keys` by that much.
     fn make_room(&mut self, now: u64) {
         if self.keys.len() < self.max_keys {
             return;
         }
-        let idle = self.keys.iter().filter(|(_, s)| s.in_flight == 0);
-        let victims: Vec<String> = if due(self.last_bulk_evict, now) {
-            self.last_bulk_evict = Some(now);
-            let mut by_age: Vec<(u64, &String)> = idle.map(|(k, s)| (s.last_seen, k)).collect();
-            let n = (self.max_keys / EVICT_DIVISOR).max(1).min(by_age.len());
-            if n > 0 {
-                by_age.select_nth_unstable_by_key(n - 1, |e| e.0);
-            }
-            by_age[..n].iter().map(|(_, k)| (*k).clone()).collect()
-        } else {
-            idle.min_by_key(|(_, s)| s.last_seen)
-                .map(|(k, _)| k.clone())
-                .into_iter()
-                .collect()
-        };
+        #[cfg(test)]
+        {
+            self.evict_passes += 1;
+        }
+        let mut cands: Vec<(u64, u64, &String)> = self
+            .keys
+            .iter()
+            .filter(|(_, s)| s.in_flight == 0)
+            .map(|(k, s)| (s.count_at(now), s.last_seen, k))
+            .collect();
+        let n = (self.max_keys / EVICT_DIVISOR).max(1).min(cands.len());
+        if n == 0 {
+            return;
+        }
+        cands.select_nth_unstable_by_key(n - 1, |&(count, seen, _)| (count, seen));
+        let victims: Vec<String> = cands[..n].iter().map(|(_, _, k)| (*k).clone()).collect();
         for k in victims {
             self.keys.remove(&k);
         }
@@ -1538,17 +1550,50 @@ mod tests {
         assert!(w.keys.contains_key("k0") && w.keys.contains_key("k3"));
         assert!(w.admit("new2", 5, 27).is_ok(), "room left by the bulk eviction");
         assert_eq!(w.keys.len(), 20);
-        // Full again within 30 s of the bulk eviction: only the single oldest (k3) goes.
+        assert_eq!(w.evict_passes, 1);
+        // Full again: another tenth goes at once (no cooldown).
         assert!(w.admit("new3", 5, 28).is_ok());
-        assert_eq!(w.keys.len(), 20);
-        assert!(!w.keys.contains_key("k3") && w.keys.contains_key("k4"));
-        // 30 s later another bulk eviction is due (k4, k5).
-        assert!(w.admit("new4", 5, 26 + PRUNE_EVERY_SECS).is_ok());
-        assert_eq!(w.keys.len(), 19);
-        assert!(!w.keys.contains_key("k4") && !w.keys.contains_key("k5"));
+        assert_eq!((w.keys.len(), w.evict_passes), (19, 2));
+        assert!(!w.keys.contains_key("k3") && !w.keys.contains_key("k4"));
+        assert!(w.keys.contains_key("k0") && w.keys.contains_key("k5"));
         // Known keys keep their counts; limit 0 refuses without storing anything.
         assert_eq!(w.admit("z", 0, 60), Err(WINDOW_SECS));
         assert!(!w.keys.contains_key("z"));
+    }
+
+    /// Churning through many new keys pays one O(n) eviction pass per tenth of the table,
+    /// not one per new key.
+    #[test]
+    fn eviction_passes_are_amortized_under_key_churn() {
+        const MAX: usize = 1000;
+        const INSERTS: usize = 50_000;
+        let mut w = IpWindow::new(MAX);
+        for i in 0..INSERTS {
+            assert!(w.admit(&format!("c{i}"), 5, 100).is_ok());
+            assert!(w.keys.len() <= MAX);
+        }
+        let per_pass = MAX / EVICT_DIVISOR;
+        let expected = (INSERTS - MAX).div_ceil(per_pass);
+        assert_eq!(w.evict_passes, expected, "one pass per {per_pass} new keys");
+    }
+
+    /// A heavy hitter keeps its count while thousands of cold keys churn through the table,
+    /// so it stays limited instead of getting a fresh allowance.
+    #[test]
+    fn heavy_key_survives_churn_and_stays_limited() {
+        const LIMIT: usize = 5;
+        let mut w = IpWindow::new(100);
+        for _ in 0..LIMIT {
+            assert!(w.admit("heavy", LIMIT, 0).is_ok());
+        }
+        assert!(w.admit("heavy", LIMIT, 0).is_err());
+        // Churn: each new key is seen once, all more recently than the heavy key.
+        for i in 0..10_000u64 {
+            assert!(w.admit(&format!("churn{i}"), LIMIT, 1 + i / 1000).is_ok());
+        }
+        assert!(w.evict_passes > 100, "the table was really churned");
+        assert!(w.keys.contains_key("heavy"), "heavy key evicted");
+        assert!(w.admit("heavy", LIMIT, 20).is_err(), "still limited after churn");
     }
 
     #[test]
