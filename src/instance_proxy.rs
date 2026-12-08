@@ -15,6 +15,12 @@
 //! * **Exactly these eight routes, POST only.** The operator routes
 //!   (`/api/runtime/instances*`: listing, minting enrollment tokens, revoking) are never
 //!   exposed here; they stay behind the server's internal-token gate.
+//! * **The limits below are best-effort, per pod.** They are in-process: a distributed
+//!   attacker with many source IPs (or /64s) can always use up per-pod caps, and every pod
+//!   counts on its own. A public deployment **must** also have edge protection in front
+//!   (CDN/WAF/load-balancer rate limiting and connection limits). What the gateway does
+//!   guarantee: no single source, or small number of sources, does disproportionate damage,
+//!   and memory stays within an explicit budget (see **Concurrency**).
 //! * **Rate-limited** per client IP and in total, per rolling hour
 //!   (`GATEWAY_INSTANCE_IP_PER_HOUR`, default 3600; `GATEWAY_INSTANCE_TOTAL_PER_HOUR`,
 //!   default 60000), with the same trusted client-IP header (`GATEWAY_CLIENT_IP_HEADER`) as
