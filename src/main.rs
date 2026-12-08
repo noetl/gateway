@@ -507,21 +507,12 @@ async fn main() -> anyhow::Result<()> {
     };
     // NoETL instance routes (crate::instance_proxy): off unless GATEWAY_INSTANCE_PROXY=on.
     // No gateway auth (each body is a signed envelope the server verifies); operator routes
-    // are never exposed.
-    let instance_routes = match instance_proxy::InstanceProxyConfig::from_env()? {
-        Some(_) if scoped.is_some() => {
-            tracing::warn!("{}=on is ignored in scoped-app mode: instance routes are not mounted",
-                instance_proxy::ENABLE_ENV);
-            Router::new()
-        }
-        Some(c) => {
-            tracing::info!(per_ip_per_hour = c.per_ip, total_per_hour = c.total,
-                max_in_flight = c.max_in_flight, ip_max_in_flight = c.ip_max_in_flight,
-                "Instance proxy ON: POST /api/instances/{{register,deregister,discover,enroll,inbox,tasks/*}}");
-            instance_proxy::routes(instance_proxy::InstanceProxy::new(c, &config.noetl.base_url)?)
-        }
-        None => Router::new(),
-    };
+    // are never exposed; empty in scoped-app mode (instance_proxy::routes_for).
+    let instance_routes = instance_proxy::routes_for(
+        instance_proxy::InstanceProxyConfig::from_env()?,
+        scoped.is_some(),
+        &config.noetl.base_url,
+    )?;
 
     let app = if let Some(state) = scoped {
         Router::new().merge(public_routes).merge(metrics_routes)

@@ -577,7 +577,30 @@ impl InstanceProxy {
     }
 }
 
-/// The eight public routes. Merge into the app only when enabled.
+/// The instance routes for the app, given the parsed config (`None`: off) and whether the
+/// gateway runs in scoped-app mode: empty when off or scoped (with a warning for the latter),
+/// else the eight public routes with no gateway auth layered on. `main` merges the result.
+pub fn routes_for(config: Option<InstanceProxyConfig>, scoped: bool, base_url: &str) -> anyhow::Result<Router> {
+    Ok(match config {
+        None => Router::new(),
+        Some(_) if scoped => {
+            tracing::warn!("{ENABLE_ENV}=on is ignored in scoped-app mode: instance routes are not mounted");
+            Router::new()
+        }
+        Some(c) => {
+            tracing::info!(
+                per_ip_per_hour = c.per_ip,
+                total_per_hour = c.total,
+                max_in_flight = c.max_in_flight,
+                ip_max_in_flight = c.ip_max_in_flight,
+                "Instance proxy ON: POST /api/instances/{{register,deregister,discover,enroll,inbox,tasks/*}}"
+            );
+            routes(InstanceProxy::new(c, base_url)?)
+        }
+    })
+}
+
+/// The eight public routes (see [`routes_for`]).
 pub fn routes(state: Arc<InstanceProxy>) -> Router {
     let mut r = Router::new();
     for route in ROUTES {
@@ -1255,6 +1278,42 @@ mod tests {
             let v: serde_json::Value = r.json().await.unwrap();
             assert_eq!(v["error"], "upstream_too_large", "{route}");
         }
+    }
+
+    /// The router assembly `main` uses: off by default and in scoped-app mode nothing is
+    /// mounted (404); on, a plain POST with no auth header reaches the server.
+    #[tokio::test]
+    async fn routes_for_mounts_only_when_on_and_not_scoped() {
+        let (up, hits) = scripted().await;
+        let http = reqwest::Client::new();
+        let status = |router: Router| {
+            let http = http.clone();
+            async move {
+                let gw = serve(router).await;
+                http.post(format!("{gw}/api/instances/discover"))
+                    .header("content-type", "application/json")
+                    .body("{}")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        let off = routes_for(cfg(&[]).unwrap(), false, &up).unwrap();
+        assert_eq!(status(off).await, 404, "off by default");
+        let on = || cfg(&[(ENABLE_ENV, "on")]).unwrap();
+        assert_eq!(
+            status(routes_for(on(), true, &up).unwrap()).await,
+            404,
+            "scoped: not mounted"
+        );
+        assert!(hits.lock().unwrap().is_empty());
+        assert_eq!(
+            status(routes_for(on(), false, &up).unwrap()).await,
+            200,
+            "on: no auth header needed"
+        );
+        assert_eq!(*hits.lock().unwrap(), vec!["/api/instances/discover".to_string()]);
     }
 
     /// A log sink for one test thread.
