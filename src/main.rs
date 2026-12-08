@@ -516,6 +516,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(c) => {
             tracing::info!(per_ip_per_hour = c.per_ip, total_per_hour = c.total,
+                max_in_flight = c.max_in_flight, ip_max_in_flight = c.ip_max_in_flight,
                 "Instance proxy ON: POST /api/instances/{{register,deregister,discover,enroll,inbox,tasks/*}}");
             instance_proxy::routes(instance_proxy::InstanceProxy::new(c, &config.noetl.base_url)?)
         }

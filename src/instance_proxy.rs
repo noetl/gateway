@@ -49,11 +49,18 @@
 //!     only loses its own (low) count, which the total limit still backstops.
 //!   - All limiter time is monotonic (seconds since the proxy started), so wall-clock steps
 //!     cannot stall sweeps or stretch windows.
-//!   - **Concurrency.** At most 256 requests are handled at once in total and at most 8
+//!   - **Concurrency.** At most `GATEWAY_INSTANCE_MAX_INFLIGHT` (default 128) requests are
+//!     handled at once in total and at most `GATEWAY_INSTANCE_IP_MAX_INFLIGHT` (default 4)
 //!     per key (counted in the per-IP state, which is never swept or evicted while a request
 //!     is in flight). Past either cap the request gets 429 with `Retry-After: 1`, and nothing
-//!     is charged, not even the per-IP rate. This bounds buffered bodies and stalled uploads
-//!     regardless of the hourly limits.
+//!     is charged, not even the per-IP rate. Both must be positive integers; a bad value or
+//!     0 fails startup (as does a per-IP or total limit of 0).
+//!   - **Memory budget.** Each permit buffers at most a 2 MiB request plus a 4 MiB
+//!     response, so the worst case is `GATEWAY_INSTANCE_MAX_INFLIGHT` × 6 MiB (768 MiB at
+//!     the default 128), and one key at most 4 × 6 MiB = 24 MiB. Size the global cap from
+//!     the pod's memory limit (budget ÷ 6 MiB, e.g. 512 MiB → 85) rather than relying on the
+//!     hourly limits. Filling every permit takes at least global ÷ per-key distinct keys (32
+//!     at the defaults), each burning 10 hits of its own quota per stalled body (see below).
 //!   - The **total** limit is *reserved* atomically once the body has arrived, right before
 //!     forwarding. A slow or stalled body therefore never holds a total slot (only its
 //!     in-flight permits). A request is admitted only if
@@ -131,10 +138,12 @@ const SUB_SECS: u64 = 60;
 const SUBS: u64 = WINDOW_SECS / SUB_SECS + 1;
 /// When the key table is full, this fraction (1/n) of it is evicted at once.
 const EVICT_DIVISOR: usize = 10;
-/// Requests handled at once, all keys together (429 beyond it).
-const MAX_IN_FLIGHT: usize = 256;
-/// Requests handled at once per per-IP key (429 beyond it).
-const MAX_IP_IN_FLIGHT: u32 = 8;
+/// Default for requests handled at once, all keys together (429 beyond it;
+/// `GATEWAY_INSTANCE_MAX_INFLIGHT`).
+const DEFAULT_MAX_IN_FLIGHT: usize = 128;
+/// Default for requests handled at once per per-IP key (429 beyond it;
+/// `GATEWAY_INSTANCE_IP_MAX_INFLIGHT`).
+const DEFAULT_IP_MAX_IN_FLIGHT: u32 = 4;
 
 /// The instance routes the gateway passes through. Nothing else under `/api/instances`.
 pub const ROUTES: [&str; 8] = [
@@ -153,6 +162,10 @@ pub struct InstanceProxyConfig {
     pub per_ip: usize,
     pub total: usize,
     pub ip_header: Option<HeaderName>,
+    /// Requests handled at once, all keys together.
+    pub max_in_flight: usize,
+    /// Requests handled at once per per-IP key.
+    pub ip_max_in_flight: u32,
 }
 
 impl InstanceProxyConfig {
@@ -170,12 +183,27 @@ impl InstanceProxyConfig {
             "" | "off" | "false" | "0" => return Ok(None),
             other => anyhow::bail!("{ENABLE_ENV}={other:?}: expected on|off"),
         }
+        // A positive integer, or the default when unset. 0 would silently refuse everything,
+        // so it fails startup like any other bad value.
         let num = |k: &str, d: usize| -> anyhow::Result<usize> {
             match get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
                 None => Ok(d),
-                Some(v) => v.parse().map_err(|e| anyhow::anyhow!("{k}={v:?}: {e}")),
+                Some(v) => match v.parse::<usize>() {
+                    Ok(0) => anyhow::bail!("{k}={v:?}: must be at least 1"),
+                    Ok(n) => Ok(n),
+                    Err(e) => anyhow::bail!("{k}={v:?}: {e}"),
+                },
             }
         };
+        let max_in_flight = num("GATEWAY_INSTANCE_MAX_INFLIGHT", DEFAULT_MAX_IN_FLIGHT)?;
+        if max_in_flight > tokio::sync::Semaphore::MAX_PERMITS {
+            anyhow::bail!("GATEWAY_INSTANCE_MAX_INFLIGHT={max_in_flight}: too large");
+        }
+        let ip_max_in_flight = u32::try_from(num(
+            "GATEWAY_INSTANCE_IP_MAX_INFLIGHT",
+            DEFAULT_IP_MAX_IN_FLIGHT as usize,
+        )?)
+        .map_err(|e| anyhow::anyhow!("GATEWAY_INSTANCE_IP_MAX_INFLIGHT: {e}"))?;
         let ip_header = match get("GATEWAY_CLIENT_IP_HEADER")
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty())
@@ -189,6 +217,8 @@ impl InstanceProxyConfig {
             per_ip: num("GATEWAY_INSTANCE_IP_PER_HOUR", 3600)?,
             total: num("GATEWAY_INSTANCE_TOTAL_PER_HOUR", 60000)?,
             ip_header,
+            max_in_flight,
+            ip_max_in_flight,
         }))
     }
 }
@@ -205,7 +235,7 @@ pub struct InstanceProxy {
     body_read_timeout: Duration,
     /// Origin of the monotonic limiter clock (see [`InstanceProxy::now`]).
     epoch: Instant,
-    /// The `MAX_IN_FLIGHT` global in-flight permits.
+    /// The global in-flight permits (`config.max_in_flight`).
     slots: tokio::sync::Semaphore,
 }
 
@@ -262,7 +292,7 @@ struct IpState {
     head: u64,
     /// When this key last made a request, for least-recently-seen eviction.
     last_seen: u64,
-    /// Requests from this key being handled right now (at most `MAX_IP_IN_FLIGHT`).
+    /// Requests from this key being handled right now (at most the per-key in-flight cap).
     in_flight: u32,
 }
 
@@ -327,6 +357,8 @@ impl IpState {
 struct IpWindow {
     keys: HashMap<String, IpState>,
     max_keys: usize,
+    /// Requests one key may have in flight at once.
+    max_in_flight: u32,
     /// When idle keys were last swept (`None`: never).
     last_prune: Option<u64>,
     /// Eviction passes over the table so far (to pin their amortized cost in tests).
@@ -343,6 +375,7 @@ impl IpWindow {
         Self {
             keys: HashMap::new(),
             max_keys,
+            max_in_flight: DEFAULT_IP_MAX_IN_FLIGHT,
             last_prune: None,
             #[cfg(test)]
             evict_passes: 0,
@@ -409,7 +442,7 @@ impl IpWindow {
         if st.sum() >= limit as u64 {
             return Err(st.retry_after(now));
         }
-        if st.in_flight >= MAX_IP_IN_FLIGHT {
+        if st.in_flight >= self.max_in_flight {
             return Err(1);
         }
         let started = acquire().ok_or(1u64)?;
@@ -447,8 +480,7 @@ impl IpWindow {
     }
 }
 
-/// A request's in-flight permits: one of the `MAX_IN_FLIGHT` global permits and one of its
-/// key's `MAX_IP_IN_FLIGHT`. Both are returned on drop, on every exit path.
+/// A request's in-flight permits: one of the global permits and one of its key's. Both are returned on drop, on every exit path.
 struct InFlight<'a> {
     _global: tokio::sync::SemaphorePermit<'a>,
     per_ip: &'a Mutex<IpWindow>,
@@ -496,15 +528,18 @@ impl InstanceProxy {
                  set it to the header your trusted proxy sets/overwrites with the client IP."
             );
         }
+        let mut per_ip = IpWindow::new(MAX_IP_KEYS);
+        per_ip.max_in_flight = config.ip_max_in_flight;
+        let slots = tokio::sync::Semaphore::new(config.max_in_flight.min(tokio::sync::Semaphore::MAX_PERMITS));
         Ok(Arc::new(Self {
             config,
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
-            per_ip: Mutex::new(IpWindow::new(MAX_IP_KEYS)),
+            per_ip: Mutex::new(per_ip),
             total: Mutex::new(TotalWindow::default()),
             body_read_timeout: BODY_READ_TIMEOUT,
             epoch: Instant::now(),
-            slots: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
+            slots,
         }))
     }
 
@@ -747,6 +782,10 @@ mod tests {
     use axum::routing::any;
     use std::collections::HashMap;
 
+    /// The caps the tests' proxies run with (the defaults, see [`open`]).
+    const MAX_IN_FLIGHT: usize = DEFAULT_MAX_IN_FLIGHT;
+    const MAX_IP_IN_FLIGHT: u32 = DEFAULT_IP_MAX_IN_FLIGHT;
+
     fn cfg(pairs: &[(&str, &str)]) -> anyhow::Result<Option<InstanceProxyConfig>> {
         let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         InstanceProxyConfig::from_lookup(|k| m.get(k).cloned())
@@ -767,6 +806,64 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!((c.per_ip, c.total), (7, 9));
+    }
+
+    #[test]
+    fn parses_in_flight_caps_strictly() {
+        let c = cfg(&[(ENABLE_ENV, "on")]).unwrap().unwrap();
+        assert_eq!((c.max_in_flight, c.ip_max_in_flight), (128, 4), "defaults");
+        let c = cfg(&[
+            (ENABLE_ENV, "on"),
+            ("GATEWAY_INSTANCE_MAX_INFLIGHT", " 64 "),
+            ("GATEWAY_INSTANCE_IP_MAX_INFLIGHT", "2"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!((c.max_in_flight, c.ip_max_in_flight), (64, 2));
+        assert_eq!(
+            cfg(&[(ENABLE_ENV, "on"), ("GATEWAY_INSTANCE_MAX_INFLIGHT", "")])
+                .unwrap()
+                .unwrap()
+                .max_in_flight,
+            128,
+            "empty means unset"
+        );
+        for k in [
+            "GATEWAY_INSTANCE_MAX_INFLIGHT",
+            "GATEWAY_INSTANCE_IP_MAX_INFLIGHT",
+            "GATEWAY_INSTANCE_IP_PER_HOUR",
+            "GATEWAY_INSTANCE_TOTAL_PER_HOUR",
+        ] {
+            for bad in ["0", "-1", "4x", "1.5", "lots"] {
+                assert!(
+                    cfg(&[(ENABLE_ENV, "on"), (k, bad)]).is_err(),
+                    "{k}={bad} must fail startup"
+                );
+            }
+        }
+        assert!(cfg(&[(ENABLE_ENV, "on"), ("GATEWAY_INSTANCE_IP_MAX_INFLIGHT", "4294967296")]).is_err());
+        assert!(cfg(&[
+            (ENABLE_ENV, "on"),
+            ("GATEWAY_INSTANCE_MAX_INFLIGHT", &usize::MAX.to_string())
+        ])
+        .is_err());
+    }
+
+    /// The configured caps are what the proxy enforces.
+    #[tokio::test]
+    async fn configured_in_flight_caps_are_applied() {
+        let mut c = open(100, 100);
+        c.max_in_flight = 3;
+        c.ip_max_in_flight = 2;
+        let p = InstanceProxy::new(c, UNREACHABLE).unwrap();
+        assert_eq!(p.slots.available_permits(), 3);
+        let a = p.admit("1.1.1.1", 0).unwrap();
+        let b = p.admit("1.1.1.1", 0).unwrap();
+        assert_eq!(p.admit("1.1.1.1", 0).err(), Some(1), "per-key cap 2");
+        let d = p.admit("2.2.2.2", 0).unwrap();
+        assert_eq!(p.admit("3.3.3.3", 0).err(), Some(1), "global cap 3");
+        drop((a, b, d));
+        assert_eq!(p.slots.available_permits(), 3);
     }
 
     async fn mock() -> String {
@@ -805,9 +902,8 @@ mod tests {
     async fn forwards_the_eight_routes_unchanged_and_nothing_else() {
         let up = mock().await;
         let c = InstanceProxyConfig {
-            per_ip: 1000,
-            total: 1000,
             ip_header: None,
+            ..open(1000, 1000)
         };
         let app = routes(InstanceProxy::new(c, &up).unwrap())
             .merge(Router::new().route("/api/{*path}", any(|| async { (StatusCode::NOT_FOUND, "not here") })));
@@ -871,11 +967,7 @@ mod tests {
     #[tokio::test]
     async fn rate_limited_and_unreachable() {
         let up = mock().await;
-        let c = InstanceProxyConfig {
-            per_ip: 2,
-            total: 100,
-            ip_header: Some(HeaderName::from_static("cf-connecting-ip")),
-        };
+        let c = open(2, 100);
         let gw = serve(routes(InstanceProxy::new(c, &up).unwrap())).await;
         let http = reqwest::Client::new();
         let call = |ip: &'static str| {
@@ -892,9 +984,8 @@ mod tests {
         assert_eq!(call("2.2.2.2").await.unwrap().status(), 202);
 
         let c = InstanceProxyConfig {
-            per_ip: 10,
-            total: 10,
             ip_header: None,
+            ..open(10, 10)
         };
         let gw = serve(routes(InstanceProxy::new(c, UNREACHABLE).unwrap())).await;
         let r = reqwest::Client::new()
@@ -972,6 +1063,8 @@ mod tests {
             per_ip,
             total,
             ip_header: Some(HeaderName::from_static("cf-connecting-ip")),
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            ip_max_in_flight: DEFAULT_IP_MAX_IN_FLIGHT,
         }
     }
 
@@ -1335,7 +1428,7 @@ mod tests {
     /// One key can hold at most MAX_IP_IN_FLIGHT requests at once; the next gets 429 without
     /// being charged, while other keys are still admitted. Disconnecting releases the permits.
     #[tokio::test]
-    async fn per_ip_in_flight_cap_refuses_the_ninth_stalled_body() {
+    async fn per_ip_in_flight_cap_refuses_one_more_stalled_body() {
         let (up, _) = scripted().await;
         let proxy = InstanceProxy::new(open(100, 100), &up).unwrap();
         let gw = serve(routes(proxy.clone())).await;
@@ -1343,7 +1436,7 @@ mod tests {
         for _ in 0..MAX_IP_IN_FLIGHT {
             conns.push(stalled(&gw, "6.6.6.6").await);
         }
-        wait_until("eight stalled bodies are admitted", || {
+        wait_until("the stalled bodies are admitted", || {
             ip_in_flight(&proxy, "6.6.6.6") == MAX_IP_IN_FLIGHT
         })
         .await;
@@ -1360,7 +1453,7 @@ mod tests {
         assert_eq!(
             ip_charged(&proxy, "6.6.6.6"),
             u64::from(MAX_IP_IN_FLIGHT),
-            "9th not charged"
+            "the refused one is not charged"
         );
         assert_eq!(
             call("6.6.6.7").await.unwrap().status(),
