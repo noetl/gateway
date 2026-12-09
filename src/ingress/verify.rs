@@ -402,6 +402,8 @@ mod tests {
             audience: None,
             service_account: None,
             tolerance_secs: None,
+            dedup_event_id: false,
+            dedup_window_secs: None,
         }
     }
 
@@ -453,6 +455,8 @@ mod tests {
             audience: None,
             service_account: None,
             tolerance_secs: None,
+            dedup_event_id: false,
+            dedup_window_secs: None,
         }
     }
 
@@ -738,6 +742,8 @@ lFO21bDlxABcQoPC4GwHh61UrN/dlS9nsZxVz0fH5D/gWj++BLI8EMYFObkkEGHV
             audience: None,
             service_account: None,
             tolerance_secs: None,
+            dedup_event_id: false,
+            dedup_window_secs: None,
         }
     }
 

@@ -22,6 +22,10 @@
 //!        fail → 401/403, metric noetl_ingress_rejected_total, NO forward, NO directives
 //!   3. ON SUCCESS ONLY: parse + resolve header directives (allowlist, RFC §7)
 //!   4. forward POST {server}/api/execute  (one execution per delivery, dedicated pool)
+//!        stripe_signature + verify.dedup_event_id: gateway-side event-id dedupe
+//!        in the shared EHDB KV (see `dispatch_with_dedupe`) —
+//!        already done → no execute, skip 5, 202 (duplicate: true);
+//!        in flight → 503 Retry-After (source retries)
 //!   5. emit subscription.message.directives_applied (audit, RFC §7.6)
 //!   6. return 202 so the source acks
 //! ```
@@ -44,6 +48,7 @@ use prometheus::{IntCounterVec, IntGaugeVec, Opts, Registry};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+use crate::ehdb_kv::EhdbKvClient;
 use config::{fetch_google_jwks, fetch_ingress_config, IngressConfig};
 use noetl_directives::{normalize_http_headers, DirectiveSpec, DispatchPlan};
 use verify::Jwks;
@@ -59,6 +64,16 @@ pub struct IngressMetrics {
     pub received: IntCounterVec,
     pub rejected: IntCounterVec,
     pub dispatched: IntCounterVec,
+    /// Verified deliveries recognised as an already-processed Stripe event
+    /// (gateway event-id dedupe) — acked 2xx, no new execution.  Not counted
+    /// in `dispatched`.
+    pub duplicate: IntCounterVec,
+    /// Verified deliveries answered 503 + Retry-After because another delivery
+    /// of the same Stripe event is mid-dispatch (not a verification reject).
+    pub in_progress: IntCounterVec,
+    /// Deliveries where a dedupe KV error/timeout made dedupe skip (fail open:
+    /// dispatched without the dedupe guarantee).
+    pub dedupe_failopen: IntCounterVec,
 }
 
 impl IngressMetrics {
@@ -81,10 +96,34 @@ impl IngressMetrics {
             ),
             &["subscription"],
         )?;
+        let duplicate = IntCounterVec::new(
+            Opts::new(
+                "noetl_ingress_duplicate_total",
+                "Verified deliveries deduplicated by Stripe event id (no new execution; acked 2xx)",
+            ),
+            &["subscription"],
+        )?;
+        let in_progress = IntCounterVec::new(
+            Opts::new(
+                "noetl_ingress_in_progress_total",
+                "Verified deliveries answered 503 + Retry-After: same Stripe event already mid-dispatch",
+            ),
+            &["subscription"],
+        )?;
+        let dedupe_failopen = IntCounterVec::new(
+            Opts::new(
+                "noetl_ingress_dedupe_failopen_total",
+                "Verified deliveries dispatched without dedupe because the dedupe KV errored or timed out",
+            ),
+            &["subscription"],
+        )?;
         registry.register(Box::new(received.clone()))?;
         registry.register(Box::new(rejected.clone()))?;
         registry.register(Box::new(dispatched.clone()))?;
-        Ok(Self { received, rejected, dispatched })
+        registry.register(Box::new(duplicate.clone()))?;
+        registry.register(Box::new(in_progress.clone()))?;
+        registry.register(Box::new(dedupe_failopen.clone()))?;
+        Ok(Self { received, rejected, dispatched, duplicate, in_progress, dedupe_failopen })
     }
 }
 
@@ -380,6 +419,8 @@ pub struct IngressState {
     config_cache: Mutex<HashMap<String, CachedConfig>>,
     jwks_cache: Mutex<Option<CachedJwks>>,
     metrics: IngressMetrics,
+    /// Shared (cross-pod) store for Stripe event-id dedupe; `None` disables it.
+    dedupe_kv: Option<EhdbKvClient>,
 }
 
 impl IngressState {
@@ -387,6 +428,7 @@ impl IngressState {
         server_base_url: String,
         internal_token: String,
         metrics: IngressMetrics,
+        dedupe_kv: Option<EhdbKvClient>,
     ) -> Self {
         Self {
             http: reqwest::Client::builder()
@@ -400,6 +442,7 @@ impl IngressState {
             config_cache: Mutex::new(HashMap::new()),
             jwks_cache: Mutex::new(None),
             metrics,
+            dedupe_kv,
         }
     }
 
@@ -521,7 +564,7 @@ pub async fn push_ingress(
                 .into_response();
         }
     };
-    let VerifiedDelivery { envelope, plan, message_id } = verified;
+    let VerifiedDelivery { envelope, plan, message_id, dedup } = verified;
 
     // ---- Verification passed. Everything below is auth-gated. ----
 
@@ -537,18 +580,30 @@ pub async fn push_ingress(
     let parent = cfg.subscription_id.parse::<i64>().ok();
     let payload = build_payload(&cfg, &envelope, &plan);
 
-    let exec_result = post_execute(
-        &st,
-        &playbook,
-        payload,
-        pool.as_deref(),
-        plan.trace.as_ref(),
-        parent,
+    let exec_body = build_execute_body(&playbook, payload, pool.as_deref(), plan.trace.as_ref(), parent);
+    let dispatch = dispatch_with_dedupe(
+        st.dedupe_kv.as_ref(),
+        dedup.as_ref(),
+        &listener,
+        &st.metrics.dedupe_failopen.with_label_values(&[&listener]),
+        || post_execute(&st, exec_body),
     )
     .await;
 
-    let execution_id = match exec_result {
-        Ok(id) => id,
+    let execution_id = match dispatch {
+        Ok(Dispatch::Executed(id)) => id,
+        Ok(Dispatch::Duplicate(existing)) => {
+            // Already processed: no new execution, so skip the new-execution
+            // side effects (dispatched metric, directives_applied audit) — but
+            // still ack 2xx so the source stops retrying.
+            st.metrics.duplicate.with_label_values(&[&listener]).inc();
+            return (
+                StatusCode::ACCEPTED,
+                Json(json!({ "status": "duplicate", "duplicate": true, "execution_id": existing })),
+            )
+                .into_response();
+        }
+        Ok(Dispatch::InProgress) => return in_progress_response(&st, &listener),
         Err(e) => {
             tracing::error!(subscription = %listener, error = %e, "forward POST /api/execute failed");
             // The source should retry — surface 502 so it does.
@@ -611,6 +666,27 @@ fn reject(
     (status, Json(json!({ "status": "rejected", "reason": reason, "detail": msg }))).into_response()
 }
 
+/// Another delivery of the same Stripe event is mid-dispatch.  503 +
+/// `Retry-After` makes the source retry later; by then it is either done
+/// (→ duplicate ack) or the pending marker is gone (→ dispatched).  Nothing is
+/// lost.
+fn in_progress_response(st: &IngressState, listener: &str) -> Response {
+    // Own counter: this is not a verification reject (`rejected_total`).
+    st.metrics.in_progress.with_label_values(&[listener]).inc();
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "status": "in_progress",
+            "reason": "in_progress",
+            "detail": "the same event is currently being dispatched; retry later",
+        })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("5"));
+    resp
+}
+
 /// A delivery that passed verification — the only way to obtain a
 /// [`DispatchPlan`] for a push delivery.
 #[derive(Debug)]
@@ -618,6 +694,340 @@ struct VerifiedDelivery {
     envelope: Value,
     plan: DispatchPlan,
     message_id: String,
+    /// Stripe event-id dedupe request (opt-in).  Only ever computed after
+    /// verification succeeds, so a forged delivery never touches the KV.
+    dedup: Option<DedupRequest>,
+}
+
+/// Default Stripe event-id dedupe window: 72h = Stripe's 3-day retry horizon.
+pub const STRIPE_DEDUP_DEFAULT_WINDOW_SECS: u64 = 259_200;
+/// Upper bound on the dedupe window (7 days).
+const STRIPE_DEDUP_MAX_WINDOW_SECS: u64 = 604_800;
+
+/// Max accepted length of a Stripe event id used as a dedup key component.
+const STRIPE_EVENT_ID_MAX_LEN: usize = 255;
+
+/// EHDB KV bucket holding the dedupe markers.  Buckets are logical names on
+/// the writer's KV face — no pre-creation (same as `sessions` / `requests`).
+///
+/// **Deployment requirement:** add `ingress_dedupe` to the writer's
+/// `KV_BUCKETS` sweeper list (noetl/worker `src/event_bus.rs`, today
+/// `["sessions", "requests"]`).  Without it, expired markers are invisible to
+/// `get` (TTL is honoured on read) but never physically reclaimed, so the
+/// bucket grows by one entry per distinct Stripe event.
+const DEDUPE_BUCKET: &str = "ingress_dedupe";
+/// TTL of the `pending:<token>` marker — longer than the 30s `/api/execute`
+/// client timeout, so it only outlives its dispatch if the gateway dies
+/// mid-flight.  Never 0 (EHDB treats ttl 0 as "never expires").
+const DEDUPE_PENDING_TTL_SECS: u64 = 60;
+/// Bound on each KV op; past it the op counts as failed (fail open).
+const DEDUPE_KV_TIMEOUT: Duration = Duration::from_secs(2);
+/// Legacy un-tokened pending marker (still read as in-progress).
+const DEDUPE_PENDING: &str = "pending";
+/// Pending marker prefix; the full value is `pending:<uuid>` (one per claimant).
+const DEDUPE_PENDING_PREFIX: &str = "pending:";
+const DEDUPE_DONE_PREFIX: &str = "done:";
+
+/// Gateway-side Stripe event-id dedupe for one verified delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DedupRequest {
+    /// `{listener}:{event_id}` within [`DEDUPE_BUCKET`].
+    key: String,
+    window_secs: u64,
+    /// The Stripe event id (for logging; not secret).
+    event_id: String,
+}
+
+/// `{listener}:{event_id}`.
+fn stripe_dedup_key(listener: &str, event_id: &str) -> String {
+    format!("{listener}:{event_id}")
+}
+
+/// The store behind the dedupe markers (EHDB KV in production, an in-memory
+/// fake in tests).  Keys are already scoped to [`DEDUPE_BUCKET`].
+trait DedupeStore {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<String>>;
+    async fn put(&self, key: &str, value: &str, ttl_secs: u64) -> anyhow::Result<()>;
+    async fn delete(&self, key: &str) -> anyhow::Result<()>;
+}
+
+impl DedupeStore for EhdbKvClient {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        EhdbKvClient::get(self, DEDUPE_BUCKET, key).await
+    }
+    async fn put(&self, key: &str, value: &str, ttl_secs: u64) -> anyhow::Result<()> {
+        EhdbKvClient::put(self, DEDUPE_BUCKET, key, value, ttl_secs).await
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<()> {
+        EhdbKvClient::delete(self, DEDUPE_BUCKET, key).await
+    }
+}
+
+/// Run one KV op under [`DEDUPE_KV_TIMEOUT`] (a timeout is an error).
+async fn kv_op<T>(fut: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    tokio::time::timeout(DEDUPE_KV_TIMEOUT, fut)
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out after {DEDUPE_KV_TIMEOUT:?}"))?
+}
+
+/// What an existing dedupe marker means for a new delivery.
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Proceed,
+    /// Already dispatched; the existing execution id, when recorded.
+    Duplicate(Option<String>),
+    /// Another delivery of the same event is being dispatched right now.
+    InProgress,
+}
+
+fn decide(existing: Option<&str>) -> Decision {
+    match existing {
+        None => Decision::Proceed,
+        Some(v) if v == DEDUPE_PENDING || v.starts_with(DEDUPE_PENDING_PREFIX) => {
+            Decision::InProgress
+        }
+        Some(v) => match v.strip_prefix(DEDUPE_DONE_PREFIX) {
+            Some(id) => Decision::Duplicate((!id.is_empty()).then(|| id.to_string())),
+            // Unknown marker (e.g. a future format) — dispatch rather than drop.
+            None => Decision::Proceed,
+        },
+    }
+}
+
+/// Outcome of [`dispatch_with_dedupe`].
+#[derive(Debug, PartialEq, Eq)]
+enum Dispatch {
+    /// `/api/execute` was called and succeeded.
+    Executed(String),
+    /// Already processed — `/api/execute` was NOT called.
+    Duplicate(Option<String>),
+    /// Same event in flight elsewhere — `/api/execute` was NOT called.
+    InProgress,
+}
+
+/// Call `execute` (one `POST /api/execute`) under Stripe event-id dedupe.
+///
+/// Without a store or a dedupe request this is just `execute`.  Otherwise:
+///
+/// 1. `get(key)`: `done:<id>` → [`Dispatch::Duplicate`]; `pending[:<token>]`
+///    → [`Dispatch::InProgress`] (handler answers 503 + Retry-After).
+/// 2. Claim: `put(key, "pending:<uuid>", 60s)` with a token unique to this
+///    delivery, then **read it back**.  Our own token → we own the claim.
+///    Anything else means a rival claimant overwrote it (last writer wins):
+///    `done:` → [`Dispatch::Duplicate`], any other value →
+///    [`Dispatch::InProgress`]; either way we yield and do NOT execute.
+/// 3. `execute`.  Success → `put(key, "done:<id>", window)`.  Failure →
+///    release the claim with `delete(key)` **only if a fresh `get` still
+///    returns our own token** (never a `done:` marker or another claimant's
+///    pending), then return the error so the source's retry dispatches again —
+///    **a failed dispatch is never remembered as done**.
+/// 4. Every KV error/timeout **fails open**: warn, count
+///    `noetl_ingress_dedupe_failopen_total`, and dispatch as if dedupe were
+///    off.  An event is never lost because the KV is down; the price is that a
+///    duplicate may slip through while it is.
+///
+/// **What remains non-atomic.**  The EHDB KV face only has Get/Put/Delete/Scan
+/// — no put-if-absent / compare-and-swap — so the claim is still
+/// check-then-act.  The read-back narrows the race but cannot close it: two
+/// deliveries that both `put` and then both `get` before either overwrite is
+/// visible to the other (i.e. landing within ~one KV round trip of each
+/// other) can each read back their own token and both execute.  Likewise the
+/// ownership-checked release is get-then-delete, so a rival claim written in
+/// the gap between them can be erased (the rival still executes; a later
+/// retry could then execute once more).  In every case the failure mode is a
+/// **duplicate execution, never a lost event**.  A crash between a successful
+/// execute and the `done` write likewise lets the next retry re-execute once
+/// the pending marker expires.  Playbooks must therefore still be idempotent
+/// on the event id.  Making the claim atomic needs a `PutIfAbsent` (or CAS)
+/// op on the EHDB KV face — a follow-up in noetl/ehdb.
+async fn dispatch_with_dedupe<S, F, Fut>(
+    store: Option<&S>,
+    dedup: Option<&DedupRequest>,
+    listener: &str,
+    failopen: &prometheus::IntCounter,
+    execute: F,
+) -> anyhow::Result<Dispatch>
+where
+    S: DedupeStore,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<String>>,
+{
+    let (Some(store), Some(d)) = (store, dedup) else {
+        return execute().await.map(Dispatch::Executed);
+    };
+    let event_id = d.event_id.as_str();
+
+    // Turn a non-Proceed decision into the yielded outcome.
+    let yield_to = |decision: Decision| -> Option<Dispatch> {
+        match decision {
+            Decision::Duplicate(id) => {
+                tracing::info!(
+                    subscription = %listener,
+                    event_id,
+                    execution_id = id.as_deref().unwrap_or(""),
+                    "stripe event already dispatched — duplicate acked, no new execution"
+                );
+                Some(Dispatch::Duplicate(id))
+            }
+            Decision::InProgress => {
+                tracing::info!(
+                    subscription = %listener,
+                    event_id,
+                    "stripe event is being dispatched by another delivery — asking source to retry"
+                );
+                Some(Dispatch::InProgress)
+            }
+            Decision::Proceed => None,
+        }
+    };
+
+    match kv_op(store.get(&d.key)).await {
+        Ok(existing) => {
+            if let Some(out) = yield_to(decide(existing.as_deref())) {
+                return Ok(out);
+            }
+        }
+        Err(e) => {
+            failopen.inc();
+            tracing::warn!(
+                subscription = %listener, event_id, error = %e,
+                "dedupe KV get failed — dispatching without dedupe (fail open)"
+            );
+            return execute().await.map(Dispatch::Executed);
+        }
+    }
+
+    // Claim with a per-delivery token, then read back to detect a rival.
+    let token = format!("{DEDUPE_PENDING_PREFIX}{}", uuid::Uuid::new_v4());
+    // Did our claim land?  (The release re-checks ownership before deleting.)
+    let mut claimed = false;
+    match kv_op(store.put(&d.key, &token, DEDUPE_PENDING_TTL_SECS)).await {
+        Err(e) => {
+            failopen.inc();
+            tracing::warn!(
+                subscription = %listener, event_id, error = %e,
+                "dedupe KV pending-mark failed — dispatching anyway (fail open)"
+            );
+        }
+        Ok(()) => match kv_op(store.get(&d.key)).await {
+            Ok(Some(v)) if v == token => claimed = true,
+            Ok(other) => {
+                // Lost the claim to a rival: yield.  A rival's `done:` is a
+                // duplicate; anything else (its pending, or the key vanished
+                // under us) is in-progress — the source retries, nothing lost.
+                let decision = match decide(other.as_deref()) {
+                    Decision::Duplicate(id) => Decision::Duplicate(id),
+                    _ => Decision::InProgress,
+                };
+                return Ok(yield_to(decision).expect("not Proceed"));
+            }
+            Err(e) => {
+                claimed = true;
+                failopen.inc();
+                tracing::warn!(
+                    subscription = %listener, event_id, error = %e,
+                    "dedupe KV claim read-back failed — dispatching anyway (fail open)"
+                );
+            }
+        },
+    }
+
+    match execute().await {
+        Ok(id) => {
+            let done = format!("{DEDUPE_DONE_PREFIX}{id}");
+            if let Err(e) = kv_op(store.put(&d.key, &done, d.window_secs.max(1))).await {
+                tracing::warn!(
+                    subscription = %listener, event_id, error = %e,
+                    "dedupe KV done-mark failed — a retry of this event may dispatch again"
+                );
+            }
+            Ok(Dispatch::Executed(id))
+        }
+        Err(err) => {
+            if claimed {
+                release_claim(store, &d.key, &token, listener, event_id).await;
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Release our pending claim after a failed execute so the source's retry
+/// dispatches again — but only while the key still holds OUR token: never
+/// erase a `done:` marker or another claimant's pending.
+async fn release_claim<S: DedupeStore>(
+    store: &S,
+    key: &str,
+    token: &str,
+    listener: &str,
+    event_id: &str,
+) {
+    let res = match kv_op(store.get(key)).await {
+        Ok(Some(v)) if v == token => kv_op(store.delete(key)).await,
+        Ok(_) => return, // no longer ours — leave it
+        Err(e) => Err(e),
+    };
+    if let Err(e) = res {
+        tracing::warn!(
+            subscription = %listener, event_id, error = %e,
+            "dedupe KV pending-release failed — retries answer 503 until it expires"
+        );
+    }
+}
+
+/// A plausible Stripe event id: `evt_` prefix, ≤ 255 chars, `[A-Za-z0-9_]`.
+fn is_valid_stripe_event_id(id: &str) -> bool {
+    id.len() > "evt_".len()
+        && id.len() <= STRIPE_EVENT_ID_MAX_LEN
+        && id.starts_with("evt_")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The top-level string `id` of a Stripe event body, if present and valid.
+fn extract_stripe_event_id(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let id = v.get("id")?.as_str()?;
+    is_valid_stripe_event_id(id).then(|| id.to_string())
+}
+
+/// Effective dedup window: `max(dedup_window_secs (default 72h), tolerance)`
+/// — so a replay inside the signature tolerance is always deduplicated —
+/// capped at 7 days and floored at 1s: a 0 TTL means "never expires" to EHDB,
+/// so `dedup_window_secs: 0, tolerance_secs: 0` must not become a permanent
+/// marker.
+fn stripe_dedup_window_secs(verify: &config::VerifyConfig) -> u64 {
+    verify
+        .dedup_window_secs
+        .unwrap_or(STRIPE_DEDUP_DEFAULT_WINDOW_SECS)
+        .max(
+            verify
+                .tolerance_secs
+                .unwrap_or(verify::STRIPE_DEFAULT_TOLERANCE_SECS),
+        )
+        .clamp(1, STRIPE_DEDUP_MAX_WINDOW_SECS)
+}
+
+/// Decide the dedup request for an ALREADY-VERIFIED delivery.  `None` unless
+/// the subscription is `stripe_signature` with `dedup_event_id: true` and the
+/// body carries a valid event id.  A missing/invalid id does not reject the
+/// (verified) delivery — dedup is just skipped, with a warn that carries no
+/// body content.
+fn plan_dedup(cfg: &IngressConfig, body: &[u8]) -> Option<DedupRequest> {
+    if cfg.verify.verify_type != "stripe_signature" || !cfg.verify.dedup_event_id {
+        return None;
+    }
+    let Some(event_id) = extract_stripe_event_id(body) else {
+        tracing::warn!(
+            subscription = %cfg.listener,
+            "stripe dedup enabled but delivery has no valid top-level event id; dispatching without dedup"
+        );
+        return None;
+    };
+    Some(DedupRequest {
+        key: stripe_dedup_key(&cfg.listener, &event_id),
+        window_secs: stripe_dedup_window_secs(&cfg.verify),
+        event_id,
+    })
 }
 
 /// Verify the delivery and — **only on success** — build the envelope and
@@ -647,8 +1057,10 @@ fn verify_then_plan(
         },
         None => DispatchPlan::default(),
     };
+    // Auth-gated too: the dedup key is derived only from a verified body.
+    let dedup = plan_dedup(cfg, body);
 
-    Ok(VerifiedDelivery { envelope, plan, message_id })
+    Ok(VerifiedDelivery { envelope, plan, message_id, dedup })
 }
 
 /// Build a lowercased header map from an axum `HeaderMap`.
@@ -801,16 +1213,16 @@ fn build_payload(cfg: &IngressConfig, envelope: &Value, plan: &DispatchPlan) -> 
     Value::Object(payload)
 }
 
-/// `POST {server}/api/execute` — one execution per delivery, on the resolved
-/// playbook + pool, carrying the trace + parent (the subscription) lineage.
-async fn post_execute(
-    st: &IngressState,
+/// The `/api/execute` request body — one execution per delivery, on the
+/// resolved playbook + pool, carrying the trace + parent (the subscription)
+/// lineage.
+fn build_execute_body(
     playbook: &str,
     payload: Value,
     pool: Option<&str>,
     trace: Option<&noetl_directives::TraceContext>,
     parent: Option<i64>,
-) -> anyhow::Result<String> {
+) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("path".to_string(), json!(playbook));
     body.insert("workload".to_string(), payload);
@@ -826,15 +1238,12 @@ async fn post_execute(
     if let Some(pid) = parent {
         body.insert("parent_execution_id".to_string(), json!(pid));
     }
+    Value::Object(body)
+}
 
-    let url = format!("{}/api/execute", st.server_base_url.trim_end_matches('/'));
-    let resp = st.http.post(&url).json(&Value::Object(body)).send().await?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        anyhow::bail!("/api/execute returned {}: {}", status, text);
-    }
-    let parsed: Value = serde_json::from_str(&text)?;
+/// The `execution_id` of a successful `/api/execute` response body.
+fn parse_execute_response(text: &str) -> anyhow::Result<String> {
+    let parsed: Value = serde_json::from_str(text)?;
     parsed
         .get("execution_id")
         .map(|v| match v {
@@ -842,6 +1251,19 @@ async fn post_execute(
             other => other.to_string(),
         })
         .ok_or_else(|| anyhow::anyhow!("/api/execute response missing execution_id: {text}"))
+}
+
+/// `POST {server}/api/execute` with a body from [`build_execute_body`];
+/// returns the new execution id.
+async fn post_execute(st: &IngressState, body: Value) -> anyhow::Result<String> {
+    let url = format!("{}/api/execute", st.server_base_url.trim_end_matches('/'));
+    let resp = st.http.post(&url).json(&body).send().await?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!("/api/execute returned {}: {}", status, text);
+    }
+    parse_execute_response(&text)
 }
 
 /// Emit `subscription.message.directives_applied` (RFC §7.6) — best-effort.
@@ -1263,5 +1685,460 @@ mod tests {
         let text = serde_json::to_string(&ok.envelope).unwrap();
         assert!(!text.contains("stripe-signature"), "signature header leaked: {text}");
         assert!(text.contains("evt_e2e"));
+        // Dedup is opt-in: not configured → no dedup request.
+        assert!(ok.dedup.is_none());
+    }
+
+    // ---- Stripe event-id dedup (opt-in) ----
+
+    fn stripe_dedup_cfg(dedup: bool, window: Option<u64>, tolerance: Option<u64>) -> IngressConfig {
+        serde_json::from_value(json!({
+            "listener": "stripe-test",
+            "catalog_path": "muno/subscriptions/stripe-test",
+            "source": "webhook",
+            "subscription_id": "42",
+            "verify": {
+                "type": "stripe_signature", "secret": "whsec_dd",
+                "dedup_event_id": dedup, "dedup_window_secs": window, "tolerance_secs": tolerance
+            },
+            "dispatch": { "playbook": "muno/playbooks/payments-webhook" }
+        }))
+        .unwrap()
+    }
+
+    fn stripe_headers(secret: &str, body: &[u8]) -> serde_json::Map<String, Value> {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut m = <Hmac<Sha256>>::new_from_slice(secret.as_bytes()).unwrap();
+        m.update(format!("{t}.").as_bytes());
+        m.update(body);
+        let sig = hex::encode(m.finalize().into_bytes());
+        serde_json::from_value(json!({ "stripe-signature": format!("t={t},v1={sig}") })).unwrap()
+    }
+
+    #[test]
+    fn dedup_key_construction() {
+        assert_eq!(stripe_dedup_key("stripe-test", "evt_123"), "stripe-test:evt_123");
+    }
+
+    #[test]
+    fn stripe_event_id_extraction() {
+        assert_eq!(
+            extract_stripe_event_id(br#"{"id":"evt_1NabcXYZ_09","type":"x"}"#).as_deref(),
+            Some("evt_1NabcXYZ_09")
+        );
+        // Missing, non-string, bad prefix, bad chars, bare prefix.
+        assert!(extract_stripe_event_id(br#"{"type":"x"}"#).is_none());
+        assert!(extract_stripe_event_id(br#"{"id":12345}"#).is_none());
+        assert!(extract_stripe_event_id(br#"{"id":null}"#).is_none());
+        assert!(extract_stripe_event_id(br#"{"id":"ch_123"}"#).is_none());
+        assert!(extract_stripe_event_id(br#"{"id":"evt_a:b"}"#).is_none());
+        assert!(extract_stripe_event_id(br#"{"id":"evt_"}"#).is_none());
+        // Nested id doesn't count — only top-level.
+        assert!(extract_stripe_event_id(br#"{"data":{"id":"evt_1"}}"#).is_none());
+        // Overlong.
+        let at_limit = format!("evt_{}", "a".repeat(STRIPE_EVENT_ID_MAX_LEN - 4));
+        let over = format!("evt_{}", "a".repeat(STRIPE_EVENT_ID_MAX_LEN - 3));
+        assert!(extract_stripe_event_id(json!({ "id": at_limit }).to_string().as_bytes()).is_some());
+        assert!(extract_stripe_event_id(json!({ "id": over }).to_string().as_bytes()).is_none());
+        // Non-JSON / non-object / empty.
+        assert!(extract_stripe_event_id(b"id=evt_1").is_none());
+        assert!(extract_stripe_event_id(br#"["evt_1"]"#).is_none());
+        assert!(extract_stripe_event_id(b"").is_none());
+    }
+
+    #[test]
+    fn dedup_window_computation() {
+        // Default 72h = Stripe's 3-day retry horizon.
+        let c = stripe_dedup_cfg(true, None, None);
+        assert_eq!(stripe_dedup_window_secs(&c.verify), 259_200);
+        // Explicit.
+        let c = stripe_dedup_cfg(true, Some(86_400), None);
+        assert_eq!(stripe_dedup_window_secs(&c.verify), 86_400);
+        // Clamped to 7 days — whether from the window or the tolerance.
+        let c = stripe_dedup_cfg(true, Some(10_000_000), None);
+        assert_eq!(stripe_dedup_window_secs(&c.verify), 604_800);
+        let c = stripe_dedup_cfg(true, None, Some(10_000_000));
+        assert_eq!(stripe_dedup_window_secs(&c.verify), 604_800);
+        // Tolerance larger than the window wins.
+        let c = stripe_dedup_cfg(true, Some(60), Some(600));
+        assert_eq!(stripe_dedup_window_secs(&c.verify), 600);
+        // Explicit window smaller than the default tolerance → default tolerance.
+        let c = stripe_dedup_cfg(true, Some(10), None);
+        assert_eq!(stripe_dedup_window_secs(&c.verify), verify::STRIPE_DEFAULT_TOLERANCE_SECS);
+        // 0 window + 0 tolerance → floored at 1s (EHDB ttl 0 = never expires).
+        let c = stripe_dedup_cfg(true, Some(0), Some(0));
+        assert_eq!(stripe_dedup_window_secs(&c.verify), 1);
+    }
+
+    #[test]
+    fn dedup_applied_only_when_opted_in_and_stripe() {
+        let body = br#"{"id":"evt_abc","type":"payment_intent.succeeded"}"#;
+
+        // Opted in + verified → dedup request.
+        let c = stripe_dedup_cfg(true, Some(3600), None);
+        let ok = verify_then_plan(&c, &stripe_headers("whsec_dd", body), body, None).unwrap();
+        assert_eq!(
+            ok.dedup,
+            Some(DedupRequest {
+                key: "stripe-test:evt_abc".into(),
+                window_secs: 3600,
+                event_id: "evt_abc".into(),
+            })
+        );
+
+        // Flag off → none.
+        let c = stripe_dedup_cfg(false, Some(3600), None);
+        let ok = verify_then_plan(&c, &stripe_headers("whsec_dd", body), body, None).unwrap();
+        assert!(ok.dedup.is_none());
+
+        // Not stripe_signature, even with the flag set → none.
+        let mut c = directive_cfg();
+        c.verify.dedup_event_id = true;
+        let mut h = serde_json::Map::new();
+        h.insert("x-sig".into(), json!(sign("topsecret", body)));
+        let ok = verify_then_plan(&c, &h, body, None).unwrap();
+        assert!(ok.dedup.is_none());
+
+        // Verified but no valid id → still accepted, just no dedup.
+        let c = stripe_dedup_cfg(true, None, None);
+        let no_id = br#"{"type":"ping"}"#;
+        let ok = verify_then_plan(&c, &stripe_headers("whsec_dd", no_id), no_id, None).unwrap();
+        assert!(ok.dedup.is_none());
+    }
+
+    #[test]
+    fn forged_stripe_delivery_rejected_before_dedup() {
+        let c = stripe_dedup_cfg(true, None, None);
+        let body = br#"{"id":"evt_abc"}"#;
+        // Signed with the wrong secret → rejected; no VerifiedDelivery, so no
+        // dedup key and nothing to forward.
+        let err = verify_then_plan(&c, &stripe_headers("whsec_wrong", body), body, None)
+            .unwrap_err();
+        assert_eq!(err.reason, "bad_signature");
+    }
+
+    #[test]
+    fn execute_body_never_carries_dedup() {
+        // Dedupe is gateway-side only; /api/execute gets no `dedup` field.
+        let b = build_execute_body("pb", json!({}), Some("pool"), None, Some(42));
+        assert!(b.get("dedup").is_none());
+        assert_eq!(b.get("parent_execution_id").unwrap(), &json!(42));
+        assert_eq!(b.get("execution_pool").unwrap(), &json!("pool"));
+    }
+
+    #[test]
+    fn execute_response_parsing() {
+        assert_eq!(parse_execute_response(r#"{"execution_id":7}"#).unwrap(), "7");
+        assert_eq!(parse_execute_response(r#"{"execution_id":"61"}"#).unwrap(), "61");
+        assert!(parse_execute_response(r#"{"status":"started"}"#).is_err());
+        assert!(parse_execute_response("not json").is_err());
+    }
+
+    #[test]
+    fn decide_maps_markers() {
+        assert_eq!(decide(None), Decision::Proceed);
+        // Legacy plain `pending` and tokened `pending:<anything>`.
+        assert_eq!(decide(Some("pending")), Decision::InProgress);
+        assert_eq!(decide(Some("pending:3f2a")), Decision::InProgress);
+        assert_eq!(decide(Some("pending:")), Decision::InProgress);
+        assert_eq!(decide(Some("done:611")), Decision::Duplicate(Some("611".into())));
+        assert_eq!(decide(Some("done:")), Decision::Duplicate(None));
+        assert_eq!(decide(Some("garbage")), Decision::Proceed);
+    }
+
+    // ---- dispatch_with_dedupe, through an in-memory store ----
+
+    /// In-memory [`DedupeStore`]: last-writer-wins puts (like EHDB KV — no
+    /// put-if-absent), per-op failure injection, a call log, and scripted
+    /// rival claimants that write the key just before the N-th op.
+    #[derive(Default)]
+    struct FakeStore {
+        map: std::sync::Mutex<HashMap<String, (String, u64)>>,
+        log: std::sync::Mutex<Vec<String>>,
+        fail_get: bool,
+        fail_put: bool,
+        fail_delete: bool,
+        /// op index → rival write applied to [`KEY`] right before that op
+        /// (`Some(v)` = put v, `None` = delete).
+        rivals: std::sync::Mutex<HashMap<usize, Option<String>>>,
+    }
+
+    impl FakeStore {
+        fn with(key: &str, value: &str) -> Self {
+            let s = Self::default();
+            s.map.lock().unwrap().insert(key.into(), (value.into(), 0));
+            s
+        }
+        /// A rival delivery writes `value` (or deletes) just before op `n`.
+        fn rival_before(self, n: usize, value: Option<&str>) -> Self {
+            self.rivals.lock().unwrap().insert(n, value.map(str::to_string));
+            self
+        }
+        /// Log one op, first applying any rival write scheduled for it.
+        fn op(&self, entry: String) {
+            let mut log = self.log.lock().unwrap();
+            if let Some(w) = self.rivals.lock().unwrap().remove(&log.len()) {
+                let mut m = self.map.lock().unwrap();
+                match w {
+                    Some(v) => m.insert(KEY.into(), (v, 60)),
+                    None => m.remove(KEY),
+                };
+            }
+            log.push(entry);
+        }
+        fn entry(&self, key: &str) -> Option<(String, u64)> {
+            self.map.lock().unwrap().get(key).cloned()
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    impl DedupeStore for FakeStore {
+        async fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+            self.op("get".into());
+            anyhow::ensure!(!self.fail_get, "kv down");
+            Ok(self.map.lock().unwrap().get(key).map(|(v, _)| v.clone()))
+        }
+        async fn put(&self, key: &str, value: &str, ttl_secs: u64) -> anyhow::Result<()> {
+            // Pending tokens are random; log them normalised.
+            let shown = if value.starts_with(DEDUPE_PENDING_PREFIX) { "pending:<tok>" } else { value };
+            self.op(format!("put {shown} {ttl_secs}"));
+            anyhow::ensure!(!self.fail_put, "kv down");
+            self.map.lock().unwrap().insert(key.into(), (value.into(), ttl_secs));
+            Ok(())
+        }
+        async fn delete(&self, key: &str) -> anyhow::Result<()> {
+            self.op("delete".into());
+            anyhow::ensure!(!self.fail_delete, "kv down");
+            self.map.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    const KEY: &str = "stripe-test:evt_abc";
+
+    fn req() -> DedupRequest {
+        DedupRequest { key: KEY.into(), window_secs: 259_200, event_id: "evt_abc".into() }
+    }
+
+    /// Run the orchestrator; returns (result, whether `execute` was called).
+    async fn run(
+        store: Option<&FakeStore>,
+        d: Option<&DedupRequest>,
+        exec: anyhow::Result<String>,
+    ) -> (anyhow::Result<Dispatch>, bool) {
+        let (r, called, _) = run_counted(store, d, exec).await;
+        (r, called)
+    }
+
+    /// [`run`] plus the fail-open counter value.
+    async fn run_counted(
+        store: Option<&FakeStore>,
+        d: Option<&DedupRequest>,
+        exec: anyhow::Result<String>,
+    ) -> (anyhow::Result<Dispatch>, bool, u64) {
+        let called = std::cell::Cell::new(false);
+        let failopen = prometheus::IntCounter::new("failopen", "test").unwrap();
+        let r = dispatch_with_dedupe(store, d, "stripe-test", &failopen, || {
+            called.set(true);
+            async { exec }
+        })
+        .await;
+        (r, called.get(), failopen.get())
+    }
+
+    #[tokio::test]
+    async fn first_delivery_executes_and_records_done_with_window() {
+        let s = FakeStore::default();
+        let (r, called) = run(Some(&s), Some(&req()), Ok("77".into())).await;
+        assert!(called);
+        assert_eq!(r.unwrap(), Dispatch::Executed("77".into()));
+        assert_eq!(s.log(), ["get", "put pending:<tok> 60", "get", "put done:77 259200"]);
+        assert_eq!(s.entry(KEY), Some(("done:77".into(), 259_200)));
+    }
+
+    #[tokio::test]
+    async fn pending_claim_carries_a_unique_token_and_nonzero_ttl() {
+        // Observe the claim from inside `execute` (it is in place by then).
+        async fn claim_seen(s: &FakeStore) -> (String, u64) {
+            let failopen = prometheus::IntCounter::new("f", "t").unwrap();
+            let seen = std::cell::RefCell::new(None);
+            let _ = dispatch_with_dedupe(Some(s), Some(&req()), "stripe-test", &failopen, || {
+                *seen.borrow_mut() = s.entry(KEY);
+                async { anyhow::Ok("1".to_string()) }
+            })
+            .await;
+            seen.into_inner().expect("claim present during execute")
+        }
+        let (a, ttl_a) = claim_seen(&FakeStore::default()).await;
+        let (b, ttl_b) = claim_seen(&FakeStore::default()).await;
+        assert!(a.starts_with("pending:") && a.len() > "pending:".len(), "{a}");
+        assert_ne!(a, b, "each delivery claims with its own token");
+        assert_eq!(decide(Some(&a)), Decision::InProgress);
+        assert!(ttl_a > 0 && ttl_b > 0, "ttl 0 = never expires in EHDB");
+
+        // The done marker's TTL is floored at 1s even for a 0 window.
+        let s = FakeStore::default();
+        let zero = DedupRequest { window_secs: 0, ..req() };
+        let (r, _) = run(Some(&s), Some(&zero), Ok("7".into())).await;
+        assert_eq!(r.unwrap(), Dispatch::Executed("7".into()));
+        assert_eq!(s.entry(KEY), Some(("done:7".into(), 1)));
+    }
+
+    #[tokio::test]
+    async fn rival_overwrites_claim_before_read_back_we_yield_in_progress() {
+        // Ops: 0 get, 1 put(ours), 2 read-back ← rival's pending lands first.
+        let s = FakeStore::default().rival_before(2, Some("pending:rival"));
+        let (r, called) = run(Some(&s), Some(&req()), Ok("99".into())).await;
+        assert!(!called, "lost the claim → must not execute");
+        assert_eq!(r.unwrap(), Dispatch::InProgress);
+        assert_eq!(s.log(), ["get", "put pending:<tok> 60", "get"]);
+        assert_eq!(s.entry(KEY).unwrap().0, "pending:rival", "rival's claim untouched");
+    }
+
+    #[tokio::test]
+    async fn rival_completes_before_read_back_we_yield_duplicate() {
+        let s = FakeStore::default().rival_before(2, Some("done:55"));
+        let (r, called) = run(Some(&s), Some(&req()), Ok("99".into())).await;
+        assert!(!called);
+        assert_eq!(r.unwrap(), Dispatch::Duplicate(Some("55".into())));
+        assert_eq!(s.entry(KEY).unwrap().0, "done:55");
+    }
+
+    #[tokio::test]
+    async fn claim_vanishes_before_read_back_we_yield_in_progress() {
+        let s = FakeStore::default().rival_before(2, None);
+        let (r, called) = run(Some(&s), Some(&req()), Ok("99".into())).await;
+        assert!(!called);
+        assert_eq!(r.unwrap(), Dispatch::InProgress);
+    }
+
+    #[tokio::test]
+    async fn failed_execute_never_deletes_a_rivals_pending() {
+        // Ops: 0 get, 1 put, 2 read-back (ours), execute fails,
+        // 3 ownership get ← rival claimed in between.
+        let s = FakeStore::default().rival_before(3, Some("pending:rival"));
+        let (r, called) = run(Some(&s), Some(&req()), Err(anyhow::anyhow!("502"))).await;
+        assert!(called);
+        assert!(r.is_err());
+        assert_eq!(s.log(), ["get", "put pending:<tok> 60", "get", "get"], "no delete");
+        assert_eq!(s.entry(KEY).unwrap().0, "pending:rival");
+    }
+
+    #[tokio::test]
+    async fn failed_execute_never_deletes_a_done_marker() {
+        let s = FakeStore::default().rival_before(3, Some("done:55"));
+        let (r, called) = run(Some(&s), Some(&req()), Err(anyhow::anyhow!("502"))).await;
+        assert!(called);
+        assert!(r.is_err());
+        assert!(!s.log().contains(&"delete".to_string()));
+        assert_eq!(s.entry(KEY).unwrap().0, "done:55", "done marker preserved");
+    }
+
+    #[tokio::test]
+    async fn done_marker_is_a_duplicate_and_never_executes() {
+        let s = FakeStore::with(KEY, "done:77");
+        let (r, called) = run(Some(&s), Some(&req()), Ok("99".into())).await;
+        assert!(!called, "duplicate must not call /api/execute");
+        assert_eq!(r.unwrap(), Dispatch::Duplicate(Some("77".into())));
+        assert_eq!(s.log(), ["get"]);
+    }
+
+    #[tokio::test]
+    async fn pending_marker_is_in_progress_and_never_executes() {
+        let s = FakeStore::with(KEY, "pending");
+        let (r, called) = run(Some(&s), Some(&req()), Ok("99".into())).await;
+        assert!(!called);
+        assert_eq!(r.unwrap(), Dispatch::InProgress);
+        assert_eq!(s.entry(KEY).unwrap().0, "pending");
+    }
+
+    #[test]
+    fn in_progress_answers_503_with_retry_after() {
+        let metrics = IngressMetrics::register(&Registry::new()).unwrap();
+        let st = IngressState::new("http://x".into(), "t".into(), metrics.clone(), None);
+        let resp = in_progress_response(&st, "stripe-test");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "5");
+        // Own counter — not a verification reject.
+        assert_eq!(metrics.in_progress.with_label_values(&["stripe-test"]).get(), 1);
+        assert_eq!(metrics.rejected.with_label_values(&["stripe-test", "in_progress"]).get(), 0);
+    }
+
+    #[tokio::test]
+    async fn tokened_pending_marker_is_in_progress() {
+        let s = FakeStore::with(KEY, "pending:0b7c");
+        let (r, called) = run(Some(&s), Some(&req()), Ok("99".into())).await;
+        assert!(!called);
+        assert_eq!(r.unwrap(), Dispatch::InProgress);
+        assert_eq!(s.log(), ["get"]);
+    }
+
+    #[tokio::test]
+    async fn execute_failure_releases_pending_so_retry_dispatches() {
+        let s = FakeStore::default();
+        let (r, called) = run(Some(&s), Some(&req()), Err(anyhow::anyhow!("502"))).await;
+        assert!(called);
+        assert!(r.is_err(), "the dispatch error must surface (→ 502, source retries)");
+        // get, claim, read-back, ownership check, delete.
+        assert_eq!(s.log(), ["get", "put pending:<tok> 60", "get", "get", "delete"]);
+        assert_eq!(s.entry(KEY), None, "a failed dispatch must never be remembered");
+
+        // Stripe's retry then dispatches normally.
+        let (r, called) = run(Some(&s), Some(&req()), Ok("78".into())).await;
+        assert!(called);
+        assert_eq!(r.unwrap(), Dispatch::Executed("78".into()));
+    }
+
+    #[tokio::test]
+    async fn kv_get_error_fails_open_without_further_kv_writes() {
+        let s = FakeStore { fail_get: true, ..FakeStore::default() };
+        let (r, called, failopen) = run_counted(Some(&s), Some(&req()), Ok("77".into())).await;
+        assert!(called);
+        assert_eq!(r.unwrap(), Dispatch::Executed("77".into()));
+        assert_eq!(s.log(), ["get"]);
+        assert_eq!(failopen, 1);
+    }
+
+    #[tokio::test]
+    async fn kv_put_and_delete_errors_fail_open() {
+        let s = FakeStore { fail_put: true, ..FakeStore::default() };
+        let (r, called, failopen) = run_counted(Some(&s), Some(&req()), Ok("77".into())).await;
+        assert!(called);
+        assert_eq!(r.unwrap(), Dispatch::Executed("77".into()));
+        assert_eq!(failopen, 1);
+
+        // A failed release is only a warning — dedupe already ran, not skipped.
+        let s = FakeStore { fail_delete: true, ..FakeStore::default() };
+        let (r, called, failopen) =
+            run_counted(Some(&s), Some(&req()), Err(anyhow::anyhow!("boom"))).await;
+        assert!(called);
+        assert_eq!(r.unwrap_err().to_string(), "boom", "the execute error, not the KV one");
+        assert_eq!(failopen, 0);
+
+        // Happy path never counts fail-open.
+        let (_, _, failopen) =
+            run_counted(Some(&FakeStore::default()), Some(&req()), Ok("1".into())).await;
+        assert_eq!(failopen, 0);
+    }
+
+    #[tokio::test]
+    async fn no_store_or_no_request_just_executes() {
+        let s = FakeStore::with(KEY, "done:77");
+        // Not opted in / no valid event id → the KV is never consulted.
+        let (r, called) = run(Some(&s), None, Ok("1".into())).await;
+        assert!(called);
+        assert_eq!(r.unwrap(), Dispatch::Executed("1".into()));
+        assert!(s.log().is_empty());
+        // No KV configured.
+        let (r, called) = run(None, Some(&req()), Ok("2".into())).await;
+        assert!(called);
+        assert_eq!(r.unwrap(), Dispatch::Executed("2".into()));
     }
 }
