@@ -11,7 +11,10 @@
 use serde::Deserialize;
 
 /// Verify config (mirror of the server's `VerifyConfig`).
-#[derive(Debug, Clone, Deserialize)]
+///
+/// `Debug` is implemented by hand so `secret` (the Wallet-resolved verify
+/// secret) is never printed, even if a config ends up in a `{:?}` log line.
+#[derive(Clone, Deserialize)]
 pub struct VerifyConfig {
     #[serde(rename = "type")]
     pub verify_type: String,
@@ -26,6 +29,19 @@ pub struct VerifyConfig {
     /// `stripe_signature` only: max |now - t| in seconds (default 300).
     #[serde(default)]
     pub tolerance_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for VerifyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifyConfig")
+            .field("verify_type", &self.verify_type)
+            .field("header", &self.header)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("audience", &self.audience)
+            .field("service_account", &self.service_account)
+            .field("tolerance_secs", &self.tolerance_secs)
+            .finish()
+    }
 }
 
 /// Dispatch config (mirror of the server's `DispatchConfig`).
@@ -89,11 +105,41 @@ pub async fn fetch_ingress_config(
         return Ok(None);
     }
     let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        anyhow::bail!("ingress config fetch failed: {} - {}", status, body);
+    parse_ingress_config(status, &body)
+}
+
+/// Turn the server's response into a config.  Pure (no HTTP) so it can be
+/// unit-tested.
+///
+/// The response body carries the Wallet-resolved `verify.secret`, so errors
+/// must NEVER embed the body or serde's error text (serde_json's `Display` can
+/// echo string values, e.g. `invalid type: string "whsec_…"`).  Errors report
+/// only the HTTP status, the body length, and — for parse failures — serde's
+/// error category and line/column.
+fn parse_ingress_config(
+    status: reqwest::StatusCode,
+    body: &str,
+) -> anyhow::Result<Option<IngressConfig>> {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
     }
-    let cfg: IngressConfig = serde_json::from_str(&body)
-        .map_err(|e| anyhow::anyhow!("parse ingress config: {e} (body: {body})"))?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "ingress config fetch failed: server returned {} (body: {} bytes, redacted)",
+            status,
+            body.len()
+        );
+    }
+    let cfg: IngressConfig = serde_json::from_str(body).map_err(|e| {
+        anyhow::anyhow!(
+            "parse ingress config: invalid ingress config JSON ({:?} error at line {} column {}; status {}, body: {} bytes, redacted)",
+            e.classify(),
+            e.line(),
+            e.column(),
+            status,
+            body.len()
+        )
+    })?;
     Ok(Some(cfg))
 }
 
@@ -155,6 +201,74 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.dispatch.payload_from, "message.json");
         assert!(cfg.directives.is_none());
+    }
+
+    const SECRET: &str = "whsec_SUPERSECRET";
+
+    fn assert_redacted(e: &anyhow::Error, status: &str) {
+        for rendered in [format!("{e}"), format!("{e:#}"), format!("{e:?}")] {
+            assert!(!rendered.contains("SUPERSECRET"), "secret leaked: {rendered}");
+            assert!(rendered.contains(status), "status missing: {rendered}");
+        }
+    }
+
+    #[test]
+    fn non_2xx_error_does_not_leak_body() {
+        let body = format!(r#"{{"verify":{{"type":"hmac_sha256","secret":"{SECRET}"}}}}"#);
+        let e = parse_ingress_config(reqwest::StatusCode::INTERNAL_SERVER_ERROR, &body).unwrap_err();
+        assert_redacted(&e, "500");
+        assert!(format!("{e}").contains(&format!("{} bytes", body.len())));
+    }
+
+    #[test]
+    fn not_found_is_none() {
+        assert!(parse_ingress_config(reqwest::StatusCode::NOT_FOUND, "nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_json_error_does_not_leak_body() {
+        // Truncated JSON (syntax/EOF error) containing the secret.
+        let body = format!(r#"{{"listener":"x","verify":{{"type":"hmac_sha256","secret":"{SECRET}""#);
+        let e = parse_ingress_config(reqwest::StatusCode::OK, &body).unwrap_err();
+        assert_redacted(&e, "200");
+    }
+
+    #[test]
+    fn schema_mismatch_error_does_not_leak_body() {
+        // Secret placed where serde expects a u64: serde_json's own Display
+        // echoes it (`invalid type: string "whsec_…"`).
+        let body = format!(
+            r#"{{"listener":"x","catalog_path":"p","subscription_id":"1",
+                "verify":{{"type":"stripe_signature","secret":"{SECRET}","tolerance_secs":"{SECRET}"}},
+                "dispatch":{{"playbook":"d"}}}}"#
+        );
+        let raw = serde_json::from_str::<IngressConfig>(&body).unwrap_err().to_string();
+        assert!(raw.contains(SECRET), "precondition: serde echoes the value: {raw}");
+        let e = parse_ingress_config(reqwest::StatusCode::OK, &body).unwrap_err();
+        assert_redacted(&e, "200");
+    }
+
+    #[test]
+    fn ok_parses() {
+        let body = r#"{"listener":"x","catalog_path":"p","subscription_id":"1",
+            "verify":{"type":"bearer","secret":"t"},"dispatch":{"playbook":"d"}}"#;
+        let cfg = parse_ingress_config(reqwest::StatusCode::OK, body).unwrap().unwrap();
+        assert_eq!(cfg.verify.secret.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn verify_config_debug_redacts_secret() {
+        let body = format!(
+            r#"{{"listener":"x","catalog_path":"p","subscription_id":"1",
+                "verify":{{"type":"hmac_sha256","header":"x-sig","secret":"{SECRET}"}},
+                "dispatch":{{"playbook":"d"}}}}"#
+        );
+        let cfg = parse_ingress_config(reqwest::StatusCode::OK, &body).unwrap().unwrap();
+        for rendered in [format!("{:?}", cfg.verify), format!("{cfg:?}"), format!("{cfg:#?}")] {
+            assert!(!rendered.contains("SUPERSECRET"), "secret leaked: {rendered}");
+            assert!(rendered.contains("<redacted>"), "{rendered}");
+            assert!(rendered.contains("x-sig"), "{rendered}");
+        }
     }
 
     #[test]
