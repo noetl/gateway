@@ -29,6 +29,26 @@ pub struct VerifyConfig {
     /// `stripe_signature` only: max |now - t| in seconds (default 300).
     #[serde(default)]
     pub tolerance_secs: Option<u64>,
+    /// `stripe_signature` only, opt-in (default `false`): dedupe deliveries by
+    /// the Stripe event id (top-level `id`, `evt_…`).  When set, the gateway
+    /// records each verified event in its shared EHDB KV store (bucket
+    /// `ingress_dedupe`, key `{listener}:{event_id}`) once `/api/execute`
+    /// succeeds, and acks a later delivery of the same event with 2xx without
+    /// starting a second execution.  Best-effort and fail-open — see
+    /// `dispatch_with_dedupe` in `ingress/mod.rs`.
+    ///
+    /// The server must pass this through (noetl/server ingress config endpoint
+    /// and catalog validation) for it to take effect; when the server does not
+    /// send it, it defaults to `false` and behaviour is unchanged.
+    #[serde(default)]
+    pub dedup_event_id: bool,
+    /// `stripe_signature` + `dedup_event_id` only: dedup window in seconds.
+    /// Default 259200 (72h) — Stripe's 3-day retry horizon.  The effective
+    /// window is never shorter than `tolerance_secs` (so a replay inside the
+    /// signature tolerance is always caught) and is capped at 604800 (7 days).
+    /// Same server pass-through requirement as `dedup_event_id`.
+    #[serde(default)]
+    pub dedup_window_secs: Option<u64>,
 }
 
 impl std::fmt::Debug for VerifyConfig {
@@ -40,6 +60,8 @@ impl std::fmt::Debug for VerifyConfig {
             .field("audience", &self.audience)
             .field("service_account", &self.service_account)
             .field("tolerance_secs", &self.tolerance_secs)
+            .field("dedup_event_id", &self.dedup_event_id)
+            .field("dedup_window_secs", &self.dedup_window_secs)
             .finish()
     }
 }
@@ -201,6 +223,22 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.dispatch.payload_from, "message.json");
         assert!(cfg.directives.is_none());
+        // Dedup is opt-in: absent from the server response → off.
+        assert!(!cfg.verify.dedup_event_id);
+        assert!(cfg.verify.dedup_window_secs.is_none());
+    }
+
+    #[test]
+    fn parses_stripe_dedup_fields() {
+        let cfg: IngressConfig = serde_json::from_str(
+            r#"{"listener":"x","catalog_path":"p","subscription_id":"1",
+                "verify":{"type":"stripe_signature","secret":"whsec",
+                          "dedup_event_id":true,"dedup_window_secs":259200},
+                "dispatch":{"playbook":"d"}}"#,
+        )
+        .unwrap();
+        assert!(cfg.verify.dedup_event_id);
+        assert_eq!(cfg.verify.dedup_window_secs, Some(259200));
     }
 
     const SECRET: &str = "whsec_SUPERSECRET";
@@ -269,6 +307,21 @@ mod tests {
             assert!(rendered.contains("<redacted>"), "{rendered}");
             assert!(rendered.contains("x-sig"), "{rendered}");
         }
+    }
+
+    #[test]
+    fn verify_config_debug_shows_dedup_fields_and_still_redacts() {
+        let body = format!(
+            r#"{{"listener":"x","catalog_path":"p","subscription_id":"1",
+                "verify":{{"type":"stripe_signature","secret":"{SECRET}",
+                          "dedup_event_id":true,"dedup_window_secs":3600}},
+                "dispatch":{{"playbook":"d"}}}}"#
+        );
+        let cfg = parse_ingress_config(reqwest::StatusCode::OK, &body).unwrap().unwrap();
+        let rendered = format!("{:?}", cfg.verify);
+        assert!(!rendered.contains("SUPERSECRET"), "secret leaked: {rendered}");
+        assert!(rendered.contains("dedup_event_id: true"), "{rendered}");
+        assert!(rendered.contains("dedup_window_secs: Some(3600)"), "{rendered}");
     }
 
     #[test]

@@ -421,6 +421,10 @@ async fn main() -> anyhow::Result<()> {
             config.noetl.base_url.clone(),
             token,
             ingress_metrics,
+            // Stripe event-id dedupe state lives in the same shared EHDB KV as
+            // the session cache (bucket `ingress_dedupe`).  Own client = own
+            // connection, so dedupe latency never queues behind session lookups.
+            Some(ehdb_kv::EhdbKvClient::new(kv_addr)),
         ));
         tracing::info!("Push-ingress enabled: POST /ingress/{{listener}} (verify → forward)");
         Router::new()
