@@ -1538,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "noetl-gateway"
-version = "3.23.1"
+version = "3.24.0"
 dependencies = [
  "anyhow",
  "async-graphql",
