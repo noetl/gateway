@@ -44,6 +44,7 @@ mod identity;
 mod identity_routes_tests;
 mod ingress;
 mod agents_proxy;
+mod instance_proxy;
 mod mcp_proxy;
 mod noetl_client;
 mod runtime_registration;
@@ -508,6 +509,14 @@ async fn main() -> anyhow::Result<()> {
         }
         None => Router::new(),
     };
+    // NoETL instance routes (crate::instance_proxy): off unless GATEWAY_INSTANCE_PROXY=on.
+    // No gateway auth (each body is a signed envelope the server verifies); operator routes
+    // are never exposed; empty in scoped-app mode (instance_proxy::routes_for).
+    let instance_routes = instance_proxy::routes_for(
+        instance_proxy::InstanceProxyConfig::from_env()?,
+        scoped.is_some(),
+        &config.noetl.base_url,
+    )?;
 
     let app = if let Some(state) = scoped {
         Router::new().merge(public_routes).merge(metrics_routes)
@@ -524,6 +533,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(metrics_routes)
         .merge(graphql_routes)
         .merge(dsl_public_routes)
+        .merge(instance_routes)
         .merge(proxy_routes)
     }.layer(cors);
 
