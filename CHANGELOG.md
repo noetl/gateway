@@ -2,6 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.25.0](https://github.com/noetl/gateway/compare/v3.24.0...v3.25.0) (2026-12-10)
+
+### Features
+
+* **gateway:** public passthrough for NoETL instance routes behind GATEWAY_INSTANCE_PROXY (off by default) ([ea126ce](https://github.com/noetl/gateway/commit/ea126ceec4a0555969928c049be47635d95b9d0b)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+
+### Bug Fixes
+
+* **gateway:** 5 s instance body deadline; body failures cost 10 hits ([b18b823](https://github.com/noetl/gateway/commit/b18b823e3ebba1ed99097bfbd154faae57be9471)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** bound the instance proxy per-IP limiter and key IPv6 by /64 ([d49a866](https://github.com/noetl/gateway/commit/d49a8661923a3df27d32580cb12405dbe1fc29ee)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** bound the instance request body read in time and tell failures apart ([e20b824](https://github.com/noetl/gateway/commit/e20b8248c9d0ab5f7d9a9518f34ad4846f25637a)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** cap instance proxy concurrency and reserve the total after the body ([56467d4](https://github.com/noetl/gateway/commit/56467d467517198342897d730b75cbbb95908747)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** cap the upstream response relayed by the instance proxy ([dad7105](https://github.com/noetl/gateway/commit/dad7105c4217738eb7d4d11e2592d925a68fa2ca)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** charge the instance total limit only for accepted requests ([c2162e6](https://github.com/noetl/gateway/commit/c2162e65052d0cdafe1693b2c306af77ffbe3abc)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** configurable instance in-flight caps, lower defaults ([dd3f282](https://github.com/noetl/gateway/commit/dd3f28234e335987513bfcacc81cd5446faf8006)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** cover the instance proxy hardening with tests ([d097a52](https://github.com/noetl/gateway/commit/d097a5267af1b795a31c1e98e48296999b4d21a4)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** do not build the instance proxy in scoped-app mode ([922dd2e](https://github.com/noetl/gateway/commit/922dd2e004e054ad1ec4b11c1ff5cfb560fd6320)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** do not relay upstream 5xx bodies from the instance proxy ([5ff22e5](https://github.com/noetl/gateway/commit/5ff22e541803b668ca1e2f6e49135e040303a6f5)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** document that instance proxy limits are best-effort per pod ([067e282](https://github.com/noetl/gateway/commit/067e2821f9a40b53eb7bb2f1d44a1a1a80d94e70)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** evict a tenth of a full per-IP table, coldest keys first ([85c19d8](https://github.com/noetl/gateway/commit/85c19d8b70a18deb379a33590ff0265015ce1bb2)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** extract the instance route mounting decision and test it ([bd92581](https://github.com/noetl/gateway/commit/bd9258195da1af264d7ce55caf833697733367ed)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** fixed-size per-IP limiter state that evicts instead of locking out ([046c8f4](https://github.com/noetl/gateway/commit/046c8f45c044c5c18cb48eec805aa640556185dc)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** key the instance per-IP limit on a parsed client IP ([18b312d](https://github.com/noetl/gateway/commit/18b312d625d2b9a9f6341cfdb7d2d71e157cbbb6)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** log only status and route for an upstream 5xx ([a5c9835](https://github.com/noetl/gateway/commit/a5c9835b409d9e99b18a2c34fa2a9782aefa659b)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** make the instance body-read deadline testable and cover settling ([71fa82a](https://github.com/noetl/gateway/commit/71fa82ab65d12973f0cff0ee819edf680a2f3ef1)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** map an upstream 3xx to 502 upstream_redirect ([cc05b17](https://github.com/noetl/gateway/commit/cc05b17305e318b3191e4dd18d20629e3bc3222c)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** read at most 1 KiB of an upstream 5xx body for the log ([ac7631c](https://github.com/noetl/gateway/commit/ac7631cfd75eaede8905eb0970aef89d5bea5586)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** reserve instance proxy total slots atomically ([2b03252](https://github.com/noetl/gateway/commit/2b032525e27acb3283e2651debe1b00c1afe39c7)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** send nosniff on responses relayed by the instance proxy ([3392d6b](https://github.com/noetl/gateway/commit/3392d6b8eeb0149a0c533b7fd550e6411355be57)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **gateway:** use 127.0.0.1:1 as the unreachable instance upstream in tests ([8f225e7](https://github.com/noetl/gateway/commit/8f225e7793c4e20e06e4a47e86031ccec2a6baa1)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+
 ## [3.24.0](https://github.com/noetl/gateway/compare/v3.23.1...v3.24.0) (2026-12-10)
 
 ### Features
