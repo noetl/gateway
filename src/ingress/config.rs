@@ -60,6 +60,8 @@ impl std::fmt::Debug for VerifyConfig {
             .field("audience", &self.audience)
             .field("service_account", &self.service_account)
             .field("tolerance_secs", &self.tolerance_secs)
+            .field("dedup_event_id", &self.dedup_event_id)
+            .field("dedup_window_secs", &self.dedup_window_secs)
             .finish()
     }
 }
@@ -305,6 +307,21 @@ mod tests {
             assert!(rendered.contains("<redacted>"), "{rendered}");
             assert!(rendered.contains("x-sig"), "{rendered}");
         }
+    }
+
+    #[test]
+    fn verify_config_debug_shows_dedup_fields_and_still_redacts() {
+        let body = format!(
+            r#"{{"listener":"x","catalog_path":"p","subscription_id":"1",
+                "verify":{{"type":"stripe_signature","secret":"{SECRET}",
+                          "dedup_event_id":true,"dedup_window_secs":3600}},
+                "dispatch":{{"playbook":"d"}}}}"#
+        );
+        let cfg = parse_ingress_config(reqwest::StatusCode::OK, &body).unwrap().unwrap();
+        let rendered = format!("{:?}", cfg.verify);
+        assert!(!rendered.contains("SUPERSECRET"), "secret leaked: {rendered}");
+        assert!(rendered.contains("dedup_event_id: true"), "{rendered}");
+        assert!(rendered.contains("dedup_window_secs: Some(3600)"), "{rendered}");
     }
 
     #[test]
