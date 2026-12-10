@@ -85,12 +85,20 @@ impl EhdbKvClient {
     async fn call(&self, req: &KvReq) -> anyhow::Result<KvResp> {
         let body = serde_json::to_vec(req)?;
         let mut guard = self.sock.lock().await;
-        if guard.is_none() {
-            let sock = TcpStream::connect(self.addr.as_str()).await?;
-            sock.set_nodelay(true)?;
-            *guard = Some(sock);
-        }
-        let sock = guard.as_mut().expect("just connected");
+        // Take the socket OUT of the slot for the exchange and put it back only
+        // after a complete request/response.  This makes `call` cancel-safe: if
+        // the caller drops this future mid-exchange (e.g. a `tokio::time::timeout`
+        // around a KV op), the half-used socket is dropped with it instead of
+        // staying pooled — otherwise the next call would read the abandoned
+        // call's response as its own.
+        let mut sock = match guard.take() {
+            Some(s) => s,
+            None => {
+                let s = TcpStream::connect(self.addr.as_str()).await?;
+                s.set_nodelay(true)?;
+                s
+            }
+        };
         let result: anyhow::Result<KvResp> = async {
             let len = u32::try_from(body.len())?;
             sock.write_all(&len.to_be_bytes()).await?;
@@ -105,10 +113,11 @@ impl EhdbKvClient {
             Ok(serde_json::from_slice::<KvResp>(&buf)?)
         }
         .await;
-        if result.is_err() {
-            // Drop the socket so the next call redials — the gateway holds this
-            // for the process lifetime and must survive a writer restart.
-            *guard = None;
+        // On error the socket is dropped here so the next call redials — the
+        // gateway holds this for the process lifetime and must survive a
+        // writer restart.
+        if result.is_ok() {
+            *guard = Some(sock);
         }
         result
     }
@@ -218,6 +227,65 @@ mod tests {
         let r: KvResp = serde_json::from_str(r#"{"ok":true,"entries":[["a","1"],["b","2"]]}"#).unwrap();
         assert_eq!(r.entries.len(), 2);
         assert_eq!(r.entries[0], ("a".to_string(), "1".to_string()));
+    }
+
+    /// Read one length-prefixed request frame and return its `Get.key`.
+    async fn read_get_key(sock: &mut TcpStream) -> Option<String> {
+        let mut len = [0u8; 4];
+        sock.read_exact(&mut len).await.ok()?;
+        let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
+        sock.read_exact(&mut buf).await.ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+        v["Get"]["key"].as_str().map(str::to_string)
+    }
+
+    async fn reply_value(sock: &mut TcpStream, value: &str) {
+        let body = serde_json::to_vec(&serde_json::json!({ "ok": true, "value": value })).unwrap();
+        sock.write_all(&(body.len() as u32).to_be_bytes()).await.unwrap();
+        sock.write_all(&body).await.unwrap();
+    }
+
+    /// `call` must be cancel-safe: a call dropped mid-exchange (timeout) must
+    /// not leave its socket pooled, or the next call would read the abandoned
+    /// call's late response as its own.  The mock answers each Get with its
+    /// key, delaying only the very first answer past the caller's timeout.
+    #[tokio::test]
+    async fn timed_out_call_does_not_poison_the_next_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let acc = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let first_conn = acc.fetch_add(1, Ordering::SeqCst) == 0;
+                tokio::spawn(async move {
+                    let mut first_req = true;
+                    while let Some(key) = read_get_key(&mut sock).await {
+                        if first_conn && first_req {
+                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        }
+                        first_req = false;
+                        reply_value(&mut sock, &key).await;
+                    }
+                });
+            }
+        });
+
+        let client = EhdbKvClient::new(addr);
+        let slow = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            client.get("b", "stale"),
+        )
+        .await;
+        assert!(slow.is_err(), "first call must time out");
+
+        // Let the stale response arrive on the abandoned socket.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let v = client.get("b", "fresh").await.unwrap();
+        assert_eq!(v.as_deref(), Some("fresh"), "must not read the stale response");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "the next call redials");
     }
 
     /// TTL crosses the wire in milliseconds; the gateway's config is seconds.

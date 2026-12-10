@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.24.0](https://github.com/noetl/gateway/compare/v3.23.1...v3.24.0) (2026-12-10)
+
+### Features
+
+* **ingress:** opt-in Stripe event-id dedupe for stripe_signature ([5590910](https://github.com/noetl/gateway/commit/559091028fa22bd48779c7d815f529a49c9dd16a))
+
+### Bug Fixes
+
+* **ingress:** show dedup fields in VerifyConfig Debug (secret stays redacted) ([8c5db7f](https://github.com/noetl/gateway/commit/8c5db7f920231ff5423b4059cfc5922acec887fa))
+
+## [3.23.1](https://github.com/noetl/gateway/compare/v3.23.0...v3.23.1) (2026-12-10)
+
+### Bug Fixes
+
+* **ingress:** redact config response body from error logs ([fa65b19](https://github.com/noetl/gateway/commit/fa65b196a2845b6c4e1a13ba345892d24b10af09))
+
 ## [3.23.0](https://github.com/noetl/gateway/compare/v3.22.2...v3.23.0) (2026-12-05)
 
 ### Features
