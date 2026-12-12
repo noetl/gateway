@@ -47,6 +47,7 @@ mod agents_proxy;
 mod instance_proxy;
 mod mcp_proxy;
 mod noetl_client;
+mod runtime_contract;
 mod runtime_registration;
 mod playbook_state;
 mod proxy;
@@ -350,7 +351,6 @@ async fn main() -> anyhow::Result<()> {
     // Public routes (no auth required)
     let public_routes = Router::new()
         .route("/health", get(health_check))
-        .route("/api/runtime/contract", get(runtime_contract))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/validate", post(auth::validate_session))
         .route("/api/auth/check-access", post(auth::check_access))
@@ -501,7 +501,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Public, read-only DSL knowledge-base routes (crate::dsl_public): off
     // unless GATEWAY_PUBLIC_DSL=on. No auth, no credentials forwarded.
-    let dsl_public_routes = match dsl_public::DslPublicConfig::from_env()? {
+    let dsl_public_config = dsl_public::DslPublicConfig::from_env()?;
+    let public_dsl_on = dsl_public_config.is_some();
+    let dsl_public_routes = match dsl_public_config {
         Some(c) => {
             tracing::info!(per_ip_per_hour = c.per_ip, total_per_hour = c.total,
                 "Public DSL routes ON: GET /noetl/api/dsl/{{version,schema,tools}}, POST /noetl/api/dsl/validate");
@@ -512,19 +514,36 @@ async fn main() -> anyhow::Result<()> {
     // NoETL instance routes (crate::instance_proxy): off unless GATEWAY_INSTANCE_PROXY=on.
     // No gateway auth (each body is a signed envelope the server verifies); operator routes
     // are never exposed; empty in scoped-app mode (instance_proxy::routes_for).
+    let instance_proxy_config = instance_proxy::InstanceProxyConfig::from_env()?;
+    let instance_proxy_on = instance_proxy_config.is_some();
     let instance_routes = instance_proxy::routes_for(
-        instance_proxy::InstanceProxyConfig::from_env()?,
+        instance_proxy_config,
         scoped.is_some(),
         &config.noetl.base_url,
     )?;
 
+    // GET /api/runtime/contract describes exactly what is mounted below, so it is
+    // built from the same flags (crate::runtime_contract). Public in every mode.
+    let contract_routes = runtime_contract::routes(Arc::new(runtime_contract::Surfaces {
+        scoped_app: scoped.is_some(),
+        guest_sessions: guests.is_some(),
+        auth_providers: providers.is_some(),
+        push_ingress: config.internal_api_token.is_some(),
+        mcp_proxy: mcp_proxy::mcp_proxy_enabled(),
+        agents_proxy: agents_proxy::agents_proxy_enabled(),
+        public_dsl: public_dsl_on,
+        instance_proxy: instance_proxy_on,
+        auth_bypass: auth::middleware::is_auth_bypass_enabled(),
+    }));
+
     let app = if let Some(state) = scoped {
-        Router::new().merge(public_routes).merge(metrics_routes)
+        Router::new().merge(public_routes).merge(contract_routes).merge(metrics_routes)
             .merge(scoped_apps::routes(state).route_layer(middleware::from_fn_with_state(
                 auth_state.clone(), auth::middleware::auth_middleware)))
     } else {
         Router::new()
         .merge(public_routes)
+        .merge(contract_routes)
         .merge(guest_routes)
         .merge(provider_routes)
         .merge(sharding_diagnostic_routes)
@@ -617,110 +636,6 @@ fn build_auth0_runtime_block() -> Option<Value> {
     let redirect_uri = std::env::var("GATEWAY_AUTH0_REDIRECT_URI").unwrap_or_default();
     let audience = std::env::var("GATEWAY_AUTH0_AUDIENCE").unwrap_or_default();
     build_auth0_runtime_block_from(&domain, &client_id, &redirect_uri, &audience)
-}
-
-async fn runtime_contract() -> Json<Value> {
-    let mut body = json!({
-        "gateway_version": env!("CARGO_PKG_VERSION"),
-        "contract_version": "2026-04-26",
-        "summary": "Gateway authenticates clients and forwards canonical NoETL API calls. Agent and MCP activity is executed by NoETL playbooks/workers, not by Gateway.",
-        "routes": {
-            "public": [
-                "GET /health",
-                "GET /api/runtime/contract",
-                "POST /api/auth/login",
-                "POST /api/auth/validate",
-                "POST /api/auth/check-access",
-                "POST /api/internal/callback",
-                "POST /api/internal/callback/async",
-                "POST /api/internal/progress",
-                "GET /events?session_token=..."
-            ],
-            "protected": [
-                "ANY /noetl/{*path}",
-                "POST /graphql",
-                "GET /graphql"
-            ]
-        },
-        "proxy_contract": {
-            "incoming_prefix": "/noetl/",
-            "upstream_prefix": "/api/",
-            "supported_methods": ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-            "authentication": {
-                "required": true,
-                "accepted_headers": [
-                    "Authorization: Bearer <session_token>",
-                    "x-session-token: <session_token>"
-                ],
-                "middleware": "auth_middleware"
-            },
-            "forwarded_request_headers": [
-                "Content-Type",
-                "Accept",
-                "x-* custom headers"
-            ],
-            "forwarded_response_headers": [
-                "Content-Type",
-                "Content-Length",
-                "x-* custom headers"
-            ]
-        },
-        "cli_operation_mapping": {
-            "exec": "/noetl/execute",
-            "status": "/noetl/executions/{id}/status",
-            "detail": "/noetl/executions/{id}",
-            "events": "/noetl/executions/{id}/events",
-            "cancel": "/noetl/executions/{id}/cancel",
-            "catalog_list": "/noetl/catalog/list",
-            "agent_catalog_list": "/noetl/catalog/agents/list",
-            "catalog_register": "/noetl/catalog/register",
-            "query": "/noetl/postgres/execute"
-        },
-        "execution_contract": {
-            "start": {
-                "method": "POST",
-                "path": "/noetl/execute",
-                "body": "{ path|catalog_id, workload, resource_kind: \"playbook\"|\"agent\" }"
-            },
-            "status": {
-                "method": "GET",
-                "path": "/noetl/executions/{id}/status"
-            },
-            "detail": {
-                "method": "GET",
-                "path": "/noetl/executions/{id}"
-            },
-            "events": {
-                "method": "GET",
-                "path": "/noetl/executions/{id}/events"
-            },
-            "cancel": {
-                "method": "POST",
-                "path": "/noetl/executions/{id}/cancel"
-            }
-        },
-        "agent_contract": {
-            "model": "agent-as-playbook",
-            "discovery": "/noetl/catalog/agents/list",
-            "invocation": "/noetl/execute",
-            "state": "/noetl/executions/{id}",
-            "mcp": "MCP servers are reached by NoETL worker tool execution, so activity is captured in NoETL command/event/execution state."
-        }
-    });
-
-    // Optional ``auth0`` block — surfaced when the Helm chart sets
-    // ``env.auth0Domain`` (which the deployment template maps to
-    // ``GATEWAY_AUTH0_DOMAIN``).  Consumed by ``noetl context init
-    // --from-gateway <url>`` to bootstrap a CLI context with the
-    // right Auth0 application metadata.  See ``Auth0Config`` for
-    // the full contract.
-    if let Some(auth0) = build_auth0_runtime_block() {
-        if let Value::Object(ref mut obj) = body {
-            obj.insert("auth0".to_string(), auth0);
-        }
-    }
-
-    Json(body)
 }
 
 async fn graphiql(State(()): State<()>) -> Html<String> {
