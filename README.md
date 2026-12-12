@@ -20,6 +20,7 @@ Rust API gateway for authenticated access to NoETL services. Gateway authenticat
    - `/health` endpoint returns `200`
    - upstream proxy routes function with valid auth/session.
    - `/api/runtime/contract` reports the current `/noetl/*` execution contract.
+   - `/api/runtime/contract` lists only the routes this gateway has mounted (`mode`: `standard` or `scoped_app`; the opt-in surfaces appear only when enabled), the `/noetl/*` role-based authorization, the accepted credentials (`Authorization: Bearer`, `x-session-token`, the `session_token` cookie), and the direct NoETL `/api/*` path of each CLI operation (`direct_api_operation_mapping`). Changes to the body are additive; `contract_version` is bumped when it changes.
 
 ## Notes
 
