@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.25.1](https://github.com/noetl/gateway/compare/v3.25.0...v3.25.1) (2026-12-12)
+
+### Bug Fixes
+
+* **gateway:** refresh /api/runtime/contract to match mounted routes and auth ([944801f](https://github.com/noetl/gateway/commit/944801f57fc5ddd0fb6e4898dfed0b880604f724)), closes [#5](https://github.com/noetl/gateway/issues/5)
+
 ## [3.25.0](https://github.com/noetl/gateway/compare/v3.24.0...v3.25.0) (2026-12-10)
 
 ### Features
