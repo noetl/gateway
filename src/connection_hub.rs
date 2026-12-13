@@ -164,17 +164,72 @@ pub struct ClientConnection {
     pub generation: u64,
 }
 
+/// The receiving end of an `/events` connection's channel, shared by its stream and the hub,
+/// so the hub can take what is still queued when the connection ends or is taken over (one
+/// FIFO across generations: nothing is delivered twice or out of order).
+#[derive(Clone)]
+pub struct SseReceiver {
+    rx: Arc<std::sync::Mutex<mpsc::Receiver<JsonRpcMessage>>>,
+}
+
+impl SseReceiver {
+    fn new(rx: mpsc::Receiver<JsonRpcMessage>) -> Self {
+        Self { rx: Arc::new(std::sync::Mutex::new(rx)) }
+    }
+
+    /// The lock is never held across an await or while taking another lock, so taking it
+    /// under the hub's state lock cannot deadlock.
+    fn lock(&self) -> std::sync::MutexGuard<'_, mpsc::Receiver<JsonRpcMessage>> {
+        self.rx.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn poll_recv(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<JsonRpcMessage>> {
+        self.lock().poll_recv(cx)
+    }
+
+    pub async fn recv(&self) -> Option<JsonRpcMessage> {
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
+    }
+
+    pub fn try_recv(&self) -> Result<JsonRpcMessage, mpsc::error::TryRecvError> {
+        self.lock().try_recv()
+    }
+
+    /// Stop accepting messages (what is queued can still be taken).
+    pub fn close(&self) {
+        self.lock().close();
+    }
+
+    /// Close the channel and take everything still queued, in order.
+    fn drain(&self) -> VecDeque<JsonRpcMessage> {
+        let mut rx = self.lock();
+        rx.close();
+        let mut out = VecDeque::new();
+        while let Ok(message) = rx.try_recv() {
+            out.push_back(message);
+        }
+        out
+    }
+}
+
 /// What an SSE stream needs from its registration.
 pub struct SseRegistration {
+    /// The client_id this connection was registered under: the requested one, or a fresh
+    /// one when the requested id belongs to another session.
+    pub client_id: String,
     pub generation: u64,
     /// Turns `true` (or closes) when this connection must end: its held messages overflowed,
     /// or a newer connection took over its client_id.
     pub closed: watch::Receiver<bool>,
+    pub rx: SseReceiver,
 }
 
 /// Per-connection delivery state of one SSE connection generation.
 struct SseConn {
     generation: u64,
+    session_token: String,
+    sender: SseSender,
+    rx: SseReceiver,
     /// Undroppable messages waiting for room in the channel, in order.
     held: VecDeque<JsonRpcMessage>,
     /// Hold limit: [`MAX_PENDING_PER_CLIENT`] plus whatever was carried over into `held`.
@@ -186,9 +241,22 @@ struct SseConn {
     close: watch::Sender<bool>,
 }
 
-/// Undelivered messages of a client's ended connection, waiting for it to reconnect.
+impl SseConn {
+    /// Everything undroppable this connection has not delivered, in order: what is still in
+    /// its channel (the channel is closed), then what is held. Inits are left out.
+    fn take_undelivered(&mut self) -> VecDeque<JsonRpcMessage> {
+        let mut out = self.rx.drain();
+        out.append(&mut self.held);
+        out.retain(|m| !is_init(m) && !is_droppable(m));
+        out
+    }
+}
+
+/// Undelivered messages of a client's ended connection, waiting for the same session to
+/// reconnect with the same client_id.
 struct Carry {
     at: Instant,
+    session_token: String,
     messages: VecDeque<JsonRpcMessage>,
 }
 
@@ -201,17 +269,38 @@ struct SseBook {
 }
 
 impl SseBook {
-    fn take_carry(&mut self, client_id: &str) -> VecDeque<JsonRpcMessage> {
+    /// Live carry-over of `client_id` stored by another session: the id is not theirs.
+    fn carried_for_other(&self, client_id: &str, session_token: &str) -> bool {
+        self.carry
+            .get(client_id)
+            .is_some_and(|c| c.at.elapsed() < CARRY_TTL && c.session_token != session_token)
+    }
+
+    /// Take `client_id`'s carry-over if `session_token` stored it; another session's is left
+    /// to expire.
+    fn take_carry(&mut self, client_id: &str, session_token: &str) -> VecDeque<JsonRpcMessage> {
+        if self.carried_for_other(client_id, session_token) {
+            return VecDeque::new();
+        }
         match self.carry.remove(client_id) {
             Some(c) if c.at.elapsed() < CARRY_TTL => c.messages,
             _ => VecDeque::new(),
         }
     }
 
-    fn put_carry(&mut self, client_id: &str, mut messages: VecDeque<JsonRpcMessage>) {
-        if let Some(mut older) = self.carry.remove(client_id).filter(|c| c.at.elapsed() < CARRY_TTL) {
-            older.messages.append(&mut messages);
-            messages = older.messages;
+    fn put_carry(&mut self, client_id: &str, session_token: &str, mut messages: VecDeque<JsonRpcMessage>) {
+        if let Some(older) = self.carry.remove(client_id).filter(|c| c.at.elapsed() < CARRY_TTL) {
+            if older.session_token == session_token {
+                let mut older = older.messages;
+                older.append(&mut messages);
+                messages = older;
+            } else {
+                // Not reachable through `register_sse` (an id is never shared across sessions);
+                // keep the other session's messages rather than mixing them.
+                tracing::warn!(client_id = short(client_id), "SSE carry-over belongs to another session; kept it");
+                self.carry.insert(client_id.to_string(), older);
+                return;
+            }
         }
         if messages.is_empty() {
             return;
@@ -225,7 +314,10 @@ impl SseBook {
             tracing::warn!(client_id = short(&oldest), "SSE carry-over store full; evicted the oldest client");
             self.carry.remove(&oldest);
         }
-        self.carry.insert(client_id.to_string(), Carry { at: Instant::now(), messages });
+        self.carry.insert(
+            client_id.to_string(),
+            Carry { at: Instant::now(), session_token: session_token.to_string(), messages },
+        );
     }
 }
 
@@ -271,13 +363,14 @@ enum Flush {
 }
 
 impl SseConn {
-    /// Move held messages into `sender` while it has room, in order.
-    fn flush(&mut self, sender: &SseSender) -> Flush {
+    /// Move held messages into the channel while it has room, in order. Until init is sent
+    /// everything stays held.
+    fn flush(&mut self) -> Flush {
         if self.awaiting_init {
-            return if self.held.is_empty() { Flush::Empty } else { Flush::Backlog };
+            return Flush::Backlog;
         }
         while let Some(message) = self.held.pop_front() {
-            match sender.try_send(message) {
+            match self.sender.try_send(message) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(message)) => {
                     self.held.push_front(message);
@@ -309,10 +402,10 @@ impl ConnectionHub {
 
     /// Deliver the held messages of `client_id`'s connection `generation` that now fit; called
     /// by the SSE stream as it reads (and on its heartbeat).
-    pub fn flush_pending(&self, client_id: &str, generation: u64, sender: &SseSender) {
+    pub fn flush_pending(&self, client_id: &str, generation: u64) {
         let mut book = self.lock_sse();
         if let Some(conn) = book.conns.get_mut(client_id).filter(|c| c.generation == generation) {
-            conn.flush(sender);
+            conn.flush();
         }
     }
 
@@ -333,11 +426,12 @@ impl ConnectionHub {
     }
 
     /// Send to a bounded SSE channel without waiting. Held messages go first, so order is
-    /// kept. When there is no room, a droppable message is dropped (`false`); any other is
-    /// held (`true`) up to the connection's cap. Hitting the cap ends the connection (held
-    /// messages are kept for the reconnection) and reports `false`, so a callback keeps its
-    /// request. Call with the connections lock held, so an unregister cannot race the hold.
-    fn send_sse(&self, client_id: &str, generation: u64, sender: &SseSender, message: JsonRpcMessage) -> bool {
+    /// kept. Until init is sent every message is held. When there is no room, a droppable
+    /// message is dropped (`false`); any other is held (`true`) up to the connection's cap.
+    /// Hitting the cap ends the connection (held messages are kept for the reconnection) and
+    /// reports `false`, so a callback keeps its request. Call with the connections lock held,
+    /// so an unregister cannot race the hold.
+    fn send_sse(&self, client_id: &str, generation: u64, message: JsonRpcMessage) -> bool {
         let mut book = self.lock_sse();
         let Some(conn) = book.conns.get_mut(client_id).filter(|c| c.generation == generation) else {
             return false;
@@ -345,20 +439,24 @@ impl ConnectionHub {
         if conn.overflowed {
             return false;
         }
-        let message = match conn.flush(sender) {
+        let message = match conn.flush() {
             Flush::Closed => return false,
             Flush::Backlog => message,
-            Flush::Empty => match sender.try_send(message) {
+            Flush::Empty => match conn.sender.try_send(message) {
                 Ok(()) => return true,
                 Err(mpsc::error::TrySendError::Closed(_)) => return false,
                 Err(mpsc::error::TrySendError::Full(message)) => message,
             },
         };
-        if is_droppable(&message) {
+        let droppable = is_droppable(&message);
+        if droppable && !conn.awaiting_init {
             tracing::debug!(client_id = short(client_id), "SSE client channel full; dropped a droppable message");
             return false;
         }
         if conn.held.len() >= conn.cap {
+            if droppable {
+                return false;
+            }
             // Never evict a held terminal state or result: end the connection, keep what is
             // held for its reconnection, and report this message not delivered.
             conn.overflowed = true;
@@ -373,28 +471,65 @@ impl ConnectionHub {
         true
     }
 
-    /// Register a new SSE connection. Messages sent to it are held until [`Self::send_init`];
-    /// then come messages carried over from the client's previous connection, then the rest.
-    /// A live connection with the same client_id is told to end and its held messages move
-    /// to this one.
-    pub async fn register_sse(&self, client_id: String, session_token: String, sender: SseSender) -> SseRegistration {
+    /// Register a new SSE connection with a channel of `capacity`, under `requested` client_id
+    /// when this session may use it, else under a fresh one (see
+    /// [`SseRegistration::client_id`]). A client_id is bound to the session that uses it: one
+    /// whose live connection or carried-over messages belong to another session is never
+    /// taken over, so that session's connection and messages are left alone.
+    ///
+    /// Messages sent to the connection are held until [`Self::send_init`]; then come the
+    /// messages carried over from this session's previous connection with the client_id,
+    /// then the rest. A live connection of the same session with the same client_id is told
+    /// to end, and what it has not delivered (still in its channel, then held) moves here
+    /// first, in order.
+    pub async fn register_sse(&self, requested: Option<String>, session_token: String, capacity: usize) -> SseRegistration {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (close, closed) = watch::channel(false);
+        let (sender, rx) = mpsc::channel(capacity);
+        let rx = SseReceiver::new(rx);
         let mut connections = self.connections.write().await;
-        {
+        let client_id = {
             let mut book = self.lock_sse();
-            let mut held = book.take_carry(&client_id);
+            let claimable = |id: &String| {
+                connections.get(id).is_none_or(|c| c.session_token == session_token)
+                    && !book.carried_for_other(id, &session_token)
+            };
+            let client_id = match requested {
+                Some(id) if claimable(&id) => id,
+                Some(id) => {
+                    let fresh = uuid::Uuid::new_v4().to_string();
+                    tracing::warn!(
+                        requested = short(&id),
+                        assigned = short(&fresh),
+                        "SSE client_id belongs to another session; assigned a fresh one"
+                    );
+                    fresh
+                }
+                None => uuid::Uuid::new_v4().to_string(),
+            };
+            let mut held = book.take_carry(&client_id, &session_token);
             if let Some(mut old) = book.conns.remove(&client_id) {
                 old.close.send_replace(true);
-                held.append(&mut old.held);
+                held.append(&mut old.take_undelivered());
             }
             truncate_oldest(&client_id, &mut held, MAX_CARRY_PER_CLIENT);
             let cap = MAX_PENDING_PER_CLIENT + held.len();
             book.conns.insert(
                 client_id.clone(),
-                SseConn { generation, held, cap, overflowed: false, awaiting_init: true, close },
+                SseConn {
+                    generation,
+                    session_token: session_token.clone(),
+                    sender: sender.clone(),
+                    rx: rx.clone(),
+                    held,
+                    cap,
+                    overflowed: false,
+                    awaiting_init: true,
+                    close,
+                },
             );
-        }
+            client_id
+        };
         let connection = ClientConnection {
             client_id: client_id.clone(),
             session_token: session_token.clone(),
@@ -412,23 +547,17 @@ impl ConnectionHub {
             short(&session_token),
             generation
         );
-        SseRegistration { generation, closed }
+        SseRegistration { client_id, generation, closed, rx }
     }
 
     /// Send the init message first on connection `generation`, then release what was held.
     pub async fn send_init(&self, client_id: &str, generation: u64, init: JsonRpcMessage) -> bool {
-        let connections = self.connections.read().await;
-        let Some(ConnectionType::Sse(sender)) =
-            connections.get(client_id).filter(|c| c.generation == generation).map(|c| &c.connection)
-        else {
-            return false;
-        };
         let mut book = self.lock_sse();
         let Some(conn) = book.conns.get_mut(client_id).filter(|c| c.generation == generation) else {
             return false;
         };
         conn.awaiting_init = false;
-        let sent = match sender.try_send(init) {
+        let sent = match conn.sender.try_send(init) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(init)) => {
                 conn.held.push_front(init);
@@ -436,7 +565,7 @@ impl ConnectionHub {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         };
-        conn.flush(sender);
+        conn.flush();
         sent
     }
 
@@ -470,8 +599,13 @@ impl ConnectionHub {
         };
 
         let mut connections = self.connections.write().await;
-        if let Some(old) = self.lock_sse().conns.remove(&client_id) {
-            old.close.send_replace(true);
+        {
+            let mut book = self.lock_sse();
+            if let Some(mut old) = book.conns.remove(&client_id) {
+                old.close.send_replace(true);
+                let undelivered = old.take_undelivered();
+                book.put_carry(&client_id, &old.session_token, undelivered);
+            }
         }
         let replaced = connections.insert(client_id.clone(), connection);
         self.add_to_session(&client_id, &session_token, replaced).await;
@@ -485,35 +619,19 @@ impl ConnectionHub {
     }
 
     /// Unregister connection `generation` of `client_id` (on disconnect); a newer connection
-    /// with the same client_id is left alone. `leftovers` are the messages still in its
-    /// channel: they and its held messages, if undroppable, are carried over to the client's
-    /// next connection (or appended to its newer live connection).
-    pub async fn unregister_connection(&self, client_id: &str, generation: u64, leftovers: Vec<JsonRpcMessage>) {
+    /// with the same client_id is left alone (it already took everything this one had not
+    /// delivered when it took over). What this connection has not delivered (still in its
+    /// channel, then held), if undroppable, is carried over to the same session's next
+    /// connection with this client_id.
+    pub async fn unregister_connection(&self, client_id: &str, generation: u64) {
         let mut connections = self.connections.write().await;
-        let mut undelivered: VecDeque<JsonRpcMessage> =
-            leftovers.into_iter().filter(|m| !is_droppable(m) && !is_init(m)).collect();
         let current = connections.get(client_id).is_some_and(|c| c.generation == generation);
         {
             let mut book = self.lock_sse();
             if book.conns.get(client_id).is_some_and(|c| c.generation == generation) {
-                if let Some(conn) = book.conns.remove(client_id) {
-                    undelivered.extend(conn.held.into_iter().filter(|m| !is_init(m)));
-                }
-                book.put_carry(client_id, undelivered);
-            } else if !undelivered.is_empty() {
-                // Replaced by a newer connection, which already took this one's held messages.
-                let live = connections.get(client_id).and_then(|c| match &c.connection {
-                    ConnectionType::Sse(sender) => Some((c.generation, sender)),
-                    ConnectionType::WebSocket(_) => None,
-                });
-                match live.and_then(|(g, s)| book.conns.get_mut(client_id).filter(|c| c.generation == g).map(|c| (c, s))) {
-                    Some((conn, sender)) => {
-                        conn.held.append(&mut undelivered);
-                        truncate_oldest(client_id, &mut conn.held, MAX_CARRY_PER_CLIENT);
-                        conn.cap = conn.cap.max(conn.held.len());
-                        conn.flush(sender);
-                    }
-                    None => book.put_carry(client_id, undelivered),
+                if let Some(mut conn) = book.conns.remove(client_id) {
+                    let undelivered = conn.take_undelivered();
+                    book.put_carry(client_id, &conn.session_token, undelivered);
                 }
             }
         }
@@ -537,8 +655,8 @@ impl ConnectionHub {
         let connections = self.connections.read().await;
         if let Some(conn) = connections.get(client_id) {
             match &conn.connection {
-                ConnectionType::Sse(sender) => {
-                    if self.send_sse(client_id, conn.generation, sender, message) {
+                ConnectionType::Sse(_) => {
+                    if self.send_sse(client_id, conn.generation, message) {
                         tracing::debug!("Message sent to client: {}", short(client_id));
                         return Ok(true);
                     }
@@ -647,31 +765,53 @@ mod tests {
         message.params.as_ref()?.get("execution_id")?.as_str().map(str::to_string)
     }
 
-    /// Register `client-1` and send its init; the init is consumed from the channel.
-    async fn connect(
-        hub: &ConnectionHub,
-        capacity: usize,
-    ) -> (mpsc::Receiver<JsonRpcMessage>, SseSender, SseRegistration) {
-        let (tx, mut rx) = mpsc::channel(capacity);
-        let reg = hub.register_sse("client-1".into(), "session".into(), tx.clone()).await;
-        assert!(hub.send_init("client-1", reg.generation, init()).await);
-        assert_eq!(rx.recv().await.unwrap().id, Some(json!(1)), "init goes first");
-        hub.flush_pending("client-1", reg.generation, &tx);
-        (rx, tx, reg)
+    fn result(execution_id: &str) -> JsonRpcMessage {
+        JsonRpcMessage::notification("playbook/result", json!({"executionId": execution_id}))
     }
 
-    async fn hub_with_client(capacity: usize) -> (ConnectionHub, mpsc::Receiver<JsonRpcMessage>, SseSender, u64) {
+    /// Register `client` for `session` and send its init; the init is consumed from the channel.
+    async fn connect_as(hub: &ConnectionHub, client: &str, session: &str, capacity: usize) -> SseRegistration {
+        let reg = hub.register_sse(Some(client.into()), session.into(), capacity).await;
+        assert!(hub.send_init(&reg.client_id, reg.generation, init()).await);
+        assert_eq!(reg.rx.recv().await.unwrap().id, Some(json!(1)), "init goes first");
+        hub.flush_pending(&reg.client_id, reg.generation);
+        reg
+    }
+
+    async fn connect(hub: &ConnectionHub, capacity: usize) -> SseRegistration {
+        connect_as(hub, "client-1", "session", capacity).await
+    }
+
+    async fn hub_with_client(capacity: usize) -> (ConnectionHub, SseRegistration) {
         let hub = ConnectionHub::new();
-        let (rx, tx, reg) = connect(&hub, capacity).await;
-        (hub, rx, tx, reg.generation)
+        let reg = connect(&hub, capacity).await;
+        (hub, reg)
+    }
+
+    /// Fill a capacity-1 channel with `first`, then hold `n` terminals.
+    async fn fill_with(hub: &ConnectionHub, first: JsonRpcMessage, n: usize) {
+        assert!(hub.send_to_client("client-1", first).await.unwrap());
+        for i in 0..n {
+            assert!(hub.send_to_client("client-1", state(&i.to_string(), "playbook.completed")).await.unwrap());
+        }
     }
 
     /// Fill a capacity-1 channel with progress, then hold `n` terminals.
     async fn fill(hub: &ConnectionHub, n: usize) {
-        assert!(hub.send_to_client("client-1", state("p", "step.exit")).await.unwrap());
-        for i in 0..n {
-            assert!(hub.send_to_client("client-1", state(&i.to_string(), "playbook.completed")).await.unwrap());
+        fill_with(hub, state("p", "step.exit"), n).await;
+    }
+
+    /// Everything queued on `rx` now: "init", or the execution id.
+    fn queued(rx: &SseReceiver) -> Vec<String> {
+        let mut got = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            got.push(if is_init(&m) || m.id.is_some() {
+                "init".into()
+            } else {
+                execution_id(&m).or_else(|| m.params.as_ref()?.get("executionId")?.as_str().map(str::to_string)).unwrap()
+            });
         }
+        got
     }
 
     #[test]
@@ -690,7 +830,8 @@ mod tests {
     /// the client reads.
     #[tokio::test]
     async fn a_full_channel_drops_progress_and_holds_terminals() {
-        let (hub, mut rx, tx, generation) = hub_with_client(2).await;
+        let (hub, reg) = hub_with_client(2).await;
+        let (rx, generation) = (&reg.rx, reg.generation);
         assert!(hub.send_to_client("client-1", state("1", "step.exit")).await.unwrap());
         assert!(hub.send_to_client("client-1", state("1", "step.exit")).await.unwrap());
         assert!(!hub.send_to_client("client-1", state("1", "step.exit")).await.unwrap(), "dropped");
@@ -705,7 +846,7 @@ mod tests {
         while got.len() < 4 {
             let message = rx.recv().await.unwrap();
             got.push(event_type(&message).unwrap());
-            hub.flush_pending("client-1", generation, &tx);
+            hub.flush_pending("client-1", generation);
         }
         assert_eq!(got, ["step.exit", "step.exit", "playbook.completed", "playbook.failed"]);
         assert_eq!(hub.pending_count("client-1"), 0);
@@ -716,7 +857,7 @@ mod tests {
     #[tokio::test]
     async fn overflow_ends_the_connection_and_keeps_held_messages() {
         let hub = ConnectionHub::new();
-        let (_rx, _tx, mut reg) = connect(&hub, 1).await;
+        let mut reg = connect(&hub, 1).await;
         fill(&hub, MAX_PENDING_PER_CLIENT).await;
         assert!(!*reg.closed.borrow());
         assert!(!hub.send_to_client("client-1", state("x", "playbook.completed")).await.unwrap(),
@@ -736,78 +877,164 @@ mod tests {
     #[tokio::test]
     async fn held_messages_survive_overflow_and_reconnect() {
         let hub = ConnectionHub::new();
-        let (_rx, _tx, reg) = connect(&hub, 1).await;
-        fill(&hub, MAX_PENDING_PER_CLIENT).await;
+        let reg = connect(&hub, 1).await;
+        fill_with(&hub, state("left", "playbook.failed"), MAX_PENDING_PER_CLIENT).await;
         assert!(!hub.send_to_client("client-1", state("x", "playbook.completed")).await.unwrap());
-        let leftover = state("left", "playbook.failed");
-        hub.unregister_connection("client-1", reg.generation, vec![state("p", "step.exit"), leftover]).await;
+        // The stream ends: its channel is closed, and the hub takes what is still queued.
+        reg.rx.close();
+        hub.unregister_connection("client-1", reg.generation).await;
         assert!(!hub.is_connected("client-1").await);
-        assert_eq!(hub.carry_count("client-1"), MAX_PENDING_PER_CLIENT + 1, "droppable leftovers are not kept");
+        assert_eq!(hub.carry_count("client-1"), MAX_PENDING_PER_CLIENT + 1, "channel leftover + held");
 
-        let (tx, mut rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
-        let reg = hub.register_sse("client-1".into(), "session".into(), tx).await;
+        let reg = hub.register_sse(Some("client-1".into()), "session".into(), SSE_CHANNEL_CAPACITY).await;
+        assert_eq!(reg.client_id, "client-1");
         assert_eq!(hub.carry_count("client-1"), 0);
         assert!(!hub.is_overflowed("client-1"), "a reconnect is not overflowed");
         // Sent before init: held behind the carry-over.
         assert!(hub.send_to_client("client-1", state("new", "playbook.completed")).await.unwrap());
-        assert!(rx.try_recv().is_err(), "nothing before init");
+        assert!(reg.rx.try_recv().is_err(), "nothing before init");
         assert!(hub.send_init("client-1", reg.generation, init()).await);
 
-        assert_eq!(rx.recv().await.unwrap().id, Some(json!(1)), "init first");
-        let mut got = Vec::new();
-        while let Ok(m) = rx.try_recv() {
-            got.push(execution_id(&m).unwrap());
-        }
-        let mut want = vec!["left".to_string()];
+        let mut want = vec!["init".to_string(), "left".to_string()];
         want.extend((0..MAX_PENDING_PER_CLIENT).map(|i| i.to_string()));
         want.push("new".into());
-        assert_eq!(got, want);
+        assert_eq!(queued(&reg.rx), want);
         assert!(hub.send_to_client("client-1", state("z", "playbook.completed")).await.unwrap());
     }
 
-    /// A reconnect with the same client_id while the old connection is live ends the old one,
-    /// takes its held messages, and the old connection's late cleanup leaves it alone.
+    /// A reconnect with the same client_id while the old connection is live ends the old one
+    /// and takes what it had not delivered at that moment (channel first, then held); the old
+    /// connection's late cleanup leaves the new one alone and delivers nothing twice.
     #[tokio::test]
     async fn a_stale_generation_never_removes_a_newer_connection() {
         let hub = ConnectionHub::new();
-        let (_old_rx, _old_tx, mut old) = connect(&hub, 1).await;
-        fill(&hub, 2).await;
+        let mut old = connect(&hub, 1).await;
+        fill_with(&hub, state("left", "playbook.failed"), 2).await;
 
-        let (tx, mut rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
-        let new = hub.register_sse("client-1".into(), "session".into(), tx.clone()).await;
+        let new = hub.register_sse(Some("client-1".into()), "session".into(), SSE_CHANNEL_CAPACITY).await;
+        assert_eq!(new.client_id, "client-1");
         assert_ne!(new.generation, old.generation);
         old.closed.wait_for(|c| *c).await.unwrap();
+        assert!(old.rx.try_recv().is_err(), "the old channel was drained at takeover");
         assert!(hub.send_init("client-1", new.generation, init()).await);
 
-        // The old stream's deferred cleanup runs late, with a leftover from its channel.
-        hub.unregister_connection("client-1", old.generation, vec![state("left", "playbook.failed")]).await;
+        // The old stream's deferred cleanup runs late.
+        old.rx.close();
+        hub.unregister_connection("client-1", old.generation).await;
         assert!(hub.is_connected("client-1").await, "newer connection kept");
         assert_eq!(hub.get_session_clients("session").await, ["client-1"]);
+        assert_eq!(hub.carry_count("client-1"), 0);
         assert!(hub.send_to_client("client-1", state("after", "playbook.completed")).await.unwrap());
 
-        let mut got = Vec::new();
-        while let Ok(m) = rx.try_recv() {
-            got.push(if m.id.is_some() { "init".into() } else { execution_id(&m).unwrap() });
-        }
-        assert_eq!(got, ["init", "0", "1", "left", "after"]);
+        assert_eq!(queued(&new.rx), ["init", "left", "0", "1", "after"]);
 
-        hub.unregister_connection("client-1", new.generation, vec![]).await;
+        hub.unregister_connection("client-1", new.generation).await;
         assert!(!hub.is_connected("client-1").await);
         assert!(hub.get_session_clients("session").await.is_empty());
+    }
+
+    /// Takeover keeps the SPA's order: a terminal state still queued in the old channel
+    /// arrives before the result that was held behind it, then anything sent during the new
+    /// connection's handshake; nothing reaches the old connection afterwards.
+    #[tokio::test]
+    async fn takeover_delivers_queued_state_before_held_result() {
+        let hub = ConnectionHub::new();
+        let old = connect(&hub, 1).await;
+        assert!(hub.send_to_client("client-1", state("e1", "playbook.completed")).await.unwrap());
+        assert!(hub.send_to_client("client-1", result("e1")).await.unwrap());
+        assert_eq!(hub.pending_count("client-1"), 1, "the result is held behind the queued state");
+
+        let new = hub.register_sse(Some("client-1".into()), "session".into(), SSE_CHANNEL_CAPACITY).await;
+        assert!(hub.send_to_client("client-1", result("e2")).await.unwrap());
+        assert!(new.rx.try_recv().is_err(), "nothing before init");
+        assert!(hub.send_init("client-1", new.generation, init()).await);
+
+        let got: Vec<_> = std::iter::from_fn(|| new.rx.try_recv().ok()).collect();
+        let kinds: Vec<_> = got.iter().map(|m| m.method.clone().unwrap_or_else(|| "init".into())).collect();
+        assert_eq!(kinds, ["init", "playbook/state", "playbook/result", "playbook/result"]);
+        assert_eq!(event_type(&got[1]).as_deref(), Some("playbook.completed"));
+        assert_eq!(got[2].params.as_ref().unwrap()["executionId"], "e1");
+        assert_eq!(got[3].params.as_ref().unwrap()["executionId"], "e2");
+
+        assert!(old.rx.try_recv().is_err(), "nothing left for the old connection");
+        hub.unregister_connection("client-1", old.generation).await;
+        assert!(new.rx.try_recv().is_err(), "the old cleanup re-delivers nothing");
+        assert_eq!(hub.carry_count("client-1"), 0);
+    }
+
+    /// Until init is sent, everything is held, even with nothing carried over.
+    #[tokio::test]
+    async fn everything_is_held_until_init() {
+        let hub = ConnectionHub::new();
+        let reg = hub.register_sse(None, "session".into(), SSE_CHANNEL_CAPACITY).await;
+        let id = reg.client_id.clone();
+        assert!(hub.send_to_client(&id, state("a", "step.exit")).await.unwrap());
+        assert!(hub.send_to_client(&id, state("b", "playbook.completed")).await.unwrap());
+        hub.broadcast_ping().await;
+        assert!(reg.rx.try_recv().is_err(), "nothing before init");
+        assert!(hub.send_init(&id, reg.generation, init()).await);
+        assert_eq!(queued(&reg.rx), ["init", "a", "b"]);
+    }
+
+    /// Another session asking for a live client_id gets a fresh one and none of its
+    /// messages; the owner's connection and held messages are untouched.
+    #[tokio::test]
+    async fn another_session_cannot_take_over_a_live_client_id() {
+        let hub = ConnectionHub::new();
+        let victim = connect(&hub, 1).await;
+        fill_with(&hub, state("v0", "playbook.completed"), 1).await;
+
+        let other = connect_as(&hub, "client-1", "other", SSE_CHANNEL_CAPACITY).await;
+        assert_ne!(other.client_id, "client-1", "a fresh client_id");
+        assert!(other.rx.try_recv().is_err(), "none of the victim's messages");
+        assert!(!*victim.closed.borrow(), "the victim's stream is not ended");
+        assert_eq!(hub.pending_count("client-1"), 1, "the victim's held message stays");
+        assert_eq!(hub.get_session_clients("session").await, ["client-1"]);
+        assert_eq!(hub.get_session_clients("other").await, std::slice::from_ref(&other.client_id));
+
+        assert!(hub.send_to_client("client-1", state("v1", "playbook.completed")).await.unwrap());
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            got.push(execution_id(&victim.rx.recv().await.unwrap()).unwrap());
+            hub.flush_pending("client-1", victim.generation);
+        }
+        assert_eq!(got, ["v0", "0", "v1"]);
+        assert!(other.rx.try_recv().is_err());
+    }
+
+    /// Another session reconnecting with a disconnected client_id gets a fresh one, not its
+    /// carry-over, which stays for the owner's reconnection.
+    #[tokio::test]
+    async fn another_session_does_not_get_carry_over() {
+        let hub = ConnectionHub::new();
+        let victim = connect(&hub, 1).await;
+        assert!(hub.send_to_client("client-1", state("v", "playbook.completed")).await.unwrap());
+        victim.rx.close();
+        hub.unregister_connection("client-1", victim.generation).await;
+        assert_eq!(hub.carry_count("client-1"), 1);
+
+        let other = connect_as(&hub, "client-1", "other", SSE_CHANNEL_CAPACITY).await;
+        assert_ne!(other.client_id, "client-1");
+        assert!(other.rx.try_recv().is_err(), "no carry-over for another session");
+        assert_eq!(hub.carry_count("client-1"), 1, "left for the owner");
+
+        let back = hub.register_sse(Some("client-1".into()), "session".into(), SSE_CHANNEL_CAPACITY).await;
+        assert_eq!(back.client_id, "client-1");
+        assert!(hub.send_init("client-1", back.generation, init()).await);
+        assert_eq!(queued(&back.rx), ["init", "v"]);
     }
 
     /// Unregister without anything undelivered leaves no carry-over; a closed channel
     /// reports not delivered.
     #[tokio::test]
     async fn clean_unregister_and_closed_channels() {
-        let (hub, rx, _tx, generation) = hub_with_client(1).await;
-        hub.unregister_connection("client-1", generation, vec![]).await;
+        let (hub, reg) = hub_with_client(1).await;
+        hub.unregister_connection("client-1", reg.generation).await;
         assert_eq!(hub.carry_count("client-1"), 0);
         assert!(!hub.send_to_client("client-1", state("1", "playbook.completed")).await.unwrap());
-        drop(rx);
 
-        let (hub, rx, _tx, _) = hub_with_client(1).await;
-        drop(rx);
+        let (hub, reg) = hub_with_client(1).await;
+        reg.rx.close();
         assert!(!hub.send_to_client("client-1", state("1", "playbook.completed")).await.unwrap());
         assert_eq!(hub.pending_count("client-1"), 0);
     }
@@ -817,33 +1044,34 @@ mod tests {
     fn carry_over_store_is_bounded_and_expires() {
         let mut book = SseBook::default();
         let many: VecDeque<_> = (0..MAX_CARRY_PER_CLIENT + 5).map(|i| state(&i.to_string(), "playbook.completed")).collect();
-        book.put_carry("big", many);
-        let kept = book.take_carry("big");
+        book.put_carry("big", "s", many);
+        assert!(book.take_carry("big", "other").is_empty(), "only the storing session takes it");
+        let kept = book.take_carry("big", "s");
         assert_eq!(kept.len(), MAX_CARRY_PER_CLIENT);
         assert_eq!(execution_id(&kept[0]).unwrap(), "5", "the oldest are dropped");
 
         for i in 0..MAX_CARRY_CLIENTS + 3 {
-            book.put_carry(&format!("c{i}"), VecDeque::from([state("1", "playbook.completed")]));
+            book.put_carry(&format!("c{i}"), "s", VecDeque::from([state("1", "playbook.completed")]));
         }
         assert_eq!(book.carry.len(), MAX_CARRY_CLIENTS);
         assert!(!book.carry.contains_key("c0"), "the oldest client is evicted");
         assert!(book.carry.contains_key(&format!("c{}", MAX_CARRY_CLIENTS + 2)));
 
         book.carry.get_mut("c10").unwrap().at = Instant::now() - CARRY_TTL - Duration::from_secs(1);
-        assert!(book.take_carry("c10").is_empty(), "expired");
+        assert!(book.take_carry("c10", "s").is_empty(), "expired");
         book.carry.get_mut("c11").unwrap().at = Instant::now() - CARRY_TTL - Duration::from_secs(1);
-        book.put_carry("fresh", VecDeque::from([state("1", "playbook.completed")]));
+        book.put_carry("fresh", "s", VecDeque::from([state("1", "playbook.completed")]));
         assert!(!book.carry.contains_key("c11"), "expired entries are pruned on insert");
     }
 
     /// A ping to a full channel is skipped, not queued.
     #[tokio::test]
     async fn broadcast_ping_skips_a_full_channel() {
-        let (hub, mut rx, _tx, _) = hub_with_client(1).await;
+        let (hub, reg) = hub_with_client(1).await;
         hub.send_to_client("client-1", state("1", "step.exit")).await.unwrap();
         hub.broadcast_ping().await;
         assert_eq!(hub.pending_count("client-1"), 0);
-        assert_eq!(event_type(&rx.recv().await.unwrap()).as_deref(), Some("step.exit"));
-        assert!(rx.try_recv().is_err());
+        assert_eq!(event_type(&reg.rx.recv().await.unwrap()).as_deref(), Some("step.exit"));
+        assert!(reg.rx.try_recv().is_err());
     }
 }

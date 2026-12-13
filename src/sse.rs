@@ -18,10 +18,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::mpsc;
-use uuid::Uuid;
-
-use crate::connection_hub::{ConnectionHub, JsonRpcMessage, SseRegistration, SseSender, SSE_CHANNEL_CAPACITY};
+use crate::connection_hub::{ConnectionHub, JsonRpcMessage, SseReceiver, SseRegistration, SSE_CHANNEL_CAPACITY};
 use crate::request_store::{PendingRequest, RequestStore};
 use crate::session_cache::SessionCache;
 
@@ -130,25 +127,22 @@ pub async fn sse_handler(
         }
     };
 
-    // Generate or reuse client_id
-    let client_id = params.client_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    // Create the bounded channel for sending events to the client (see `ConnectionHub::send_to_client`
-    // for the overflow policy).
-    let (tx, rx): (SseSender, mpsc::Receiver<JsonRpcMessage>) = mpsc::channel(SSE_CHANNEL_CAPACITY);
-
-    // Register connection (one generation per connection; see `ConnectionHub::register_sse`)
+    // Register the connection on a bounded channel (see `ConnectionHub::send_to_client` for
+    // the overflow policy), one generation per connection. The requested client_id is reused
+    // only if it is not another session's; otherwise the hub assigns a fresh one, which the
+    // init message returns (see `ConnectionHub::register_sse`).
     let registration = state
         .connection_hub
-        .register_sse(client_id.clone(), params.session_token.clone(), tx.clone())
+        .register_sse(params.client_id, params.session_token.clone(), SSE_CHANNEL_CAPACITY)
         .await;
+    let client_id = registration.client_id.clone();
     let generation = registration.generation;
 
-    // Get pending requests for reconnection recovery
-    // The request store is always EHDB-backed now, so there is no
-    // is-it-connected branch to take.
+    // Pending requests of this session for reconnection recovery (another session's requests
+    // under the same client_id are not shown). The request store is always EHDB-backed now,
+    // so there is no is-it-connected branch to take.
     let pending_requests = {
-        let requests = state.request_store.get_by_client(&client_id).await;
+        let requests = pending_for_session(state.request_store.get_by_client(&client_id).await, &params.session_token);
         if requests.is_empty() {
             None
         } else {
@@ -199,10 +193,7 @@ pub async fn sse_handler(
 
     let stream = EventsStream::new(
         state.connection_hub.clone(),
-        client_id,
         registration,
-        rx,
-        tx,
         Duration::from_secs(state.heartbeat_interval_secs),
     );
 
@@ -215,6 +206,11 @@ pub async fn sse_handler(
         .into_response()
 }
 
+/// The pending requests recorded by `session_token`.
+fn pending_for_session(requests: Vec<(String, PendingRequest)>, session_token: &str) -> Vec<(String, PendingRequest)> {
+    requests.into_iter().filter(|(_, r)| r.session_token == session_token).collect()
+}
+
 fn to_event(message: &JsonRpcMessage) -> Event {
     let event_type = message.method.as_deref().unwrap_or("message");
     let data = serde_json::to_string(message).unwrap_or_default();
@@ -224,35 +220,28 @@ fn to_event(message: &JsonRpcMessage) -> Event {
 /// The `/events` body: messages from the connection's channel plus a heartbeat (both flush
 /// held messages in as room frees up). It ends as soon as the hub signals this connection to
 /// close (held-message overflow, or a newer connection with the same client_id), so the
-/// client reconnects. On drop it unregisters exactly its own connection generation, handing
-/// the hub whatever was still queued in its channel so nothing undroppable is lost.
+/// client reconnects. On drop it closes its channel and unregisters exactly its own
+/// connection generation; the hub (which shares the receiver) carries over whatever was still
+/// queued, so nothing undroppable is lost. When a newer connection takes over, the hub drains
+/// this channel at that moment, so nothing is delivered twice.
 struct EventsStream {
     hub: Arc<ConnectionHub>,
     client_id: String,
     generation: u64,
-    rx: mpsc::Receiver<JsonRpcMessage>,
-    tx: SseSender,
+    rx: SseReceiver,
     heartbeat: tokio::time::Interval,
     closed: Pin<Box<dyn Future<Output = ()> + Send>>,
     ended: bool,
 }
 
 impl EventsStream {
-    fn new(
-        hub: Arc<ConnectionHub>,
-        client_id: String,
-        registration: SseRegistration,
-        rx: mpsc::Receiver<JsonRpcMessage>,
-        tx: SseSender,
-        heartbeat: Duration,
-    ) -> Self {
+    fn new(hub: Arc<ConnectionHub>, registration: SseRegistration, heartbeat: Duration) -> Self {
         let mut signal = registration.closed;
         Self {
             hub,
-            client_id,
+            client_id: registration.client_id,
             generation: registration.generation,
-            rx,
-            tx,
+            rx: registration.rx,
             heartbeat: tokio::time::interval(heartbeat),
             // Ends on `true`, or when the hub drops the sender (connection replaced/removed).
             closed: Box::pin(async move {
@@ -278,7 +267,7 @@ impl Stream for EventsStream {
         match this.rx.poll_recv(cx) {
             Poll::Ready(Some(message)) => {
                 // The read freed a slot: move held messages in.
-                this.hub.flush_pending(&this.client_id, this.generation, &this.tx);
+                this.hub.flush_pending(&this.client_id, this.generation);
                 return Poll::Ready(Some(Ok(to_event(&message))));
             }
             Poll::Ready(None) => {
@@ -289,7 +278,7 @@ impl Stream for EventsStream {
         }
         if this.heartbeat.poll_tick(cx).is_ready() {
             // Also flushes messages held after the client had already drained the channel.
-            this.hub.flush_pending(&this.client_id, this.generation, &this.tx);
+            this.hub.flush_pending(&this.client_id, this.generation);
             let ping = JsonRpcMessage::notification("ping", serde_json::json!({}));
             return Poll::Ready(Some(Ok(to_event(&ping))));
         }
@@ -299,16 +288,13 @@ impl Stream for EventsStream {
 
 impl Drop for EventsStream {
     fn drop(&mut self) {
+        // New sends now fail (a callback keeps its request); what is queued stays for the hub.
         self.rx.close();
-        let mut leftovers = Vec::new();
-        while let Ok(message) = self.rx.try_recv() {
-            leftovers.push(message);
-        }
         let hub = self.hub.clone();
         let client_id = std::mem::take(&mut self.client_id);
         let generation = self.generation;
         tokio::spawn(async move {
-            hub.unregister_connection(&client_id, generation, leftovers).await;
+            hub.unregister_connection(&client_id, generation).await;
             tracing::info!(
                 "SSE connection closed: client_id={}, generation={}",
                 &client_id[..8.min(client_id.len())],
@@ -592,12 +578,11 @@ mod tests {
     #[tokio::test]
     async fn overflow_ends_the_events_stream_and_carries_messages_over() {
         let hub = Arc::new(ConnectionHub::new());
-        let (tx, rx) = mpsc::channel(1);
-        let reg = hub.register_sse("c".into(), "s".into(), tx.clone()).await;
+        let reg = hub.register_sse(Some("c".into()), "s".into(), 1).await;
         let generation = reg.generation;
         let init = JsonRpcMessage::response(json!(1), json!({"clientId": "c"}));
         assert!(hub.send_init("c", generation, init).await);
-        let mut stream = EventsStream::new(hub.clone(), "c".into(), reg, rx, tx, Duration::from_secs(3600));
+        let mut stream = EventsStream::new(hub.clone(), reg, Duration::from_secs(3600));
 
         // The channel holds init; then MAX held, then the overflowing one.
         for i in 0..MAX_PENDING_PER_CLIENT {
@@ -619,5 +604,44 @@ mod tests {
         assert!(!hub.is_connected("c").await);
         // The held ones are carried over; the stale init left in the channel is not.
         assert_eq!(hub.carry_count("c"), MAX_PENDING_PER_CLIENT);
+    }
+
+    /// When a newer connection takes over, the old `/events` body ends and its late drop
+    /// delivers nothing twice.
+    #[tokio::test]
+    async fn a_taken_over_events_stream_ends_without_redelivering() {
+        let hub = Arc::new(ConnectionHub::new());
+        let old = hub.register_sse(Some("c".into()), "s".into(), 2).await;
+        assert!(hub.send_init("c", old.generation, JsonRpcMessage::response(json!(1), json!({"clientId": "c"}))).await);
+        assert!(hub.send_to_client("c", terminal("t")).await.unwrap());
+        let mut stream = EventsStream::new(hub.clone(), old, Duration::from_secs(3600));
+
+        let new = hub.register_sse(Some("c".into()), "s".into(), SSE_CHANNEL_CAPACITY).await;
+        assert!(hub.send_init("c", new.generation, JsonRpcMessage::response(json!(1), json!({"clientId": "c"}))).await);
+        let next = tokio::time::timeout(Duration::from_secs(1), stream.next()).await.expect("ends promptly");
+        assert!(next.is_none());
+        drop(stream);
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(hub.is_connected("c").await, "the newer connection stays");
+        let got: Vec<_> = std::iter::from_fn(|| new.rx.try_recv().ok()).collect();
+        assert_eq!(got.len(), 2, "init, then the terminal once: {got:?}");
+        assert_eq!(got[1].params.as_ref().unwrap()["execution_id"], "t");
+        assert_eq!(hub.carry_count("c"), 0);
+    }
+
+    /// Pending-request recovery lists only the caller's session's requests.
+    #[test]
+    fn pending_requests_are_filtered_by_session() {
+        let req = |session: &str| PendingRequest {
+            client_id: "c".into(),
+            session_token: session.into(),
+            execution_id: "e".into(),
+            playbook_path: "p".into(),
+            created_at: 0,
+        };
+        let kept = pending_for_session(vec![("r1".into(), req("mine")), ("r2".into(), req("theirs"))], "mine");
+        assert_eq!(kept.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["r1"]);
     }
 }

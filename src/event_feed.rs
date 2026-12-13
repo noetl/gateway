@@ -572,9 +572,8 @@ mod tests {
     ) -> (LegacyQueue, mpsc::Receiver<(String, JsonRpcMessage)>) {
         let hub = Arc::new(ConnectionHub::new());
         if connected {
-            let (tx, rx) = mpsc::channel(crate::connection_hub::SSE_CHANNEL_CAPACITY);
-            std::mem::forget(rx);
-            hub.register_sse("c1".into(), "tok".into(), tx).await;
+            // The hub keeps the channel open (it shares the receiver).
+            hub.register_sse(Some("c1".into()), "tok".into(), crate::connection_hub::SSE_CHANNEL_CAPACITY).await;
         }
         let (tx, rx) = mpsc::channel(capacity);
         (LegacyQueue::new(tx, hub), rx)
