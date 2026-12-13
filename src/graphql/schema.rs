@@ -58,6 +58,15 @@ fn bind_caller_identity(ctx: &Context<'_>, args: &mut serde_json::Value, target:
     }
 }
 
+/// The caller's session token, recorded on pending requests so `/events` returns them only
+/// to the same session (empty when the request carried no verified user).
+fn caller_session_token(ctx: &Context<'_>) -> String {
+    ctx.data_opt::<UserContext>()
+        .map(|u| u.session_token.clone())
+        .or_else(|| ctx.data_opt::<String>().cloned())
+        .unwrap_or_default()
+}
+
 fn policy(ctx: &Context<'_>) -> Arc<Policy> {
     ctx.data_opt::<Arc<Policy>>().cloned().unwrap_or_default()
 }
@@ -270,7 +279,7 @@ impl MutationRoot {
         // Store pending request for callback routing
         let final_request_id = if let Some((rid, cid, store)) = request_id {
             // Get session token from context if available
-            let session_token = ctx.data::<String>().cloned().unwrap_or_default();
+            let session_token = caller_session_token(ctx);
 
             let pending = PendingRequest {
                 client_id: cid,
@@ -355,7 +364,7 @@ impl MutationRoot {
         record_owner(ctx, &result.execution_id).await;
 
         let final_request_id = if let Some((rid, cid, store)) = request_id {
-            let session_token = ctx.data::<String>().cloned().unwrap_or_default();
+            let session_token = caller_session_token(ctx);
 
             let pending = PendingRequest {
                 client_id: cid,

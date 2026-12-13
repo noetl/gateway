@@ -166,7 +166,7 @@ pub enum ProxyAccess {
 }
 
 /// A NoETL execution id: a positive decimal integer.
-fn execution_id(s: &str) -> bool {
+pub(crate) fn execution_id(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<i64>().is_ok_and(|id| id > 0)
 }
 
@@ -226,6 +226,14 @@ impl ExecutionOwners {
         }
     }
 
+    /// Store a raw owner record (tests: malformed records).
+    #[cfg(test)]
+    pub async fn insert_raw(&self, execution_id: &str, body: &str) {
+        if let OwnerBackend::Memory(m) = &self.backend {
+            m.lock().await.insert(execution_id.into(), body.into());
+        }
+    }
+
     /// Record that `user` started `execution_id`. A guest is recorded by its
     /// guest id. Other sessions without a real user (dev bypass,
     /// `user_id <= 0`) are not recorded: nothing could match them.
@@ -258,9 +266,12 @@ impl ExecutionOwners {
             OwnerBackend::Ehdb(kv) => kv.get(&self.bucket, execution_id).await?,
             OwnerBackend::Memory(m) => m.lock().await.get(execution_id).cloned(),
         };
-        let Some(owner) = body.and_then(|b| serde_json::from_str::<ExecutionOwner>(&b).ok()) else {
+        let Some(body) = body else {
             return Ok(false);
         };
+        // A record that exists but cannot be read is an error (-> 503), not "not owned".
+        let owner: ExecutionOwner = serde_json::from_str(&body)
+            .map_err(|e| anyhow::anyhow!("malformed owner record for execution {execution_id}: {e}"))?;
         Ok(match &user.guest {
             Some(g) => owner.guest_id.as_deref() == Some(g.id.as_str()),
             None => owner.guest_id.is_none() && owner.user_id == user.user_id,
@@ -422,6 +433,17 @@ mod tests {
         assert!(owners.is_owner("42", &alice).await.unwrap());
         assert!(!owners.is_owner("42", &bob).await.unwrap());
         assert!(!owners.is_owner("43", &alice).await.unwrap());
+    }
+
+    /// A malformed owner record is an error (the caller answers 503), never "not owned".
+    #[tokio::test]
+    async fn a_malformed_owner_record_is_an_error() {
+        let owners = ExecutionOwners::in_memory();
+        let alice = UserContext { user_id: 1, ..session(&[]) };
+        owners.insert_raw("44", "{not json").await;
+        assert!(owners.is_owner("44", &alice).await.is_err());
+        owners.insert_raw("45", r#"{"unexpected": true}"#).await;
+        assert!(owners.is_owner("45", &alice).await.is_err());
     }
 
     fn guest(id: &str) -> UserContext {
