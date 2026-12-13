@@ -13,13 +13,15 @@ use axum::{
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio_stream::StreamExt;
 use uuid::Uuid;
 
-use crate::connection_hub::{ConnectionHub, JsonRpcMessage, SseSender, SSE_CHANNEL_CAPACITY};
+use crate::connection_hub::{ConnectionHub, JsonRpcMessage, SseRegistration, SseSender, SSE_CHANNEL_CAPACITY};
 use crate::request_store::{PendingRequest, RequestStore};
 use crate::session_cache::SessionCache;
 
@@ -133,13 +135,14 @@ pub async fn sse_handler(
 
     // Create the bounded channel for sending events to the client (see `ConnectionHub::send_to_client`
     // for the overflow policy).
-    let (tx, mut rx): (SseSender, mpsc::Receiver<JsonRpcMessage>) = mpsc::channel(SSE_CHANNEL_CAPACITY);
+    let (tx, rx): (SseSender, mpsc::Receiver<JsonRpcMessage>) = mpsc::channel(SSE_CHANNEL_CAPACITY);
 
-    // Register connection
-    state
+    // Register connection (one generation per connection; see `ConnectionHub::register_sse`)
+    let registration = state
         .connection_hub
         .register_sse(client_id.clone(), params.session_token.clone(), tx.clone())
         .await;
+    let generation = registration.generation;
 
     // Get pending requests for reconnection recovery
     // The request store is always EHDB-backed now, so there is no
@@ -184,8 +187,9 @@ pub async fn sse_handler(
         serde_json::to_value(init_response).unwrap_or_default(),
     );
 
-    // Through the hub, so it queues behind (not ahead of) anything already sent or held.
-    let _ = state.connection_hub.send_to_client(&client_id, init_msg).await;
+    // Init goes out first; messages carried over from the client's previous connection, and
+    // anything sent since registration, follow in order.
+    let _ = state.connection_hub.send_init(&client_id, generation, init_msg).await;
 
     tracing::info!(
         "SSE connection established: client_id={}, user={}",
@@ -193,64 +197,16 @@ pub async fn sse_handler(
         caller
     );
 
-    // Clone for cleanup
-    let hub = state.connection_hub.clone();
-    let client_id_for_cleanup = client_id.clone();
-    let heartbeat_interval = state.heartbeat_interval_secs;
-
-    // Stream from the receiver; each read frees a slot, so held messages are flushed in.
-    let (flush_hub, flush_id, flush_tx) = (hub.clone(), client_id.clone(), tx.clone());
-    let message_stream = async_stream::stream! {
-        while let Some(message) = rx.recv().await {
-            if flush_hub.is_overflowed(&flush_id) {
-                break;
-            }
-            yield message;
-            flush_hub.flush_pending(&flush_id, &flush_tx);
-            if flush_hub.is_overflowed(&flush_id) {
-                break;
-            }
-        }
-    };
-
-    // Create heartbeat stream; it also flushes held messages, in case they were held after
-    // the client had already drained the channel.
-    let (beat_hub, beat_id) = (hub.clone(), client_id.clone());
-    let heartbeat_stream = async_stream::stream! {
-        let mut interval = tokio::time::interval(Duration::from_secs(heartbeat_interval));
-        loop {
-            interval.tick().await;
-            if beat_hub.is_overflowed(&beat_id) {
-                break;
-            }
-            beat_hub.flush_pending(&beat_id, &tx);
-            let ping = JsonRpcMessage::notification("ping", serde_json::json!({}));
-            yield ping;
-        }
-    };
-
-    // Merge message stream with heartbeat
-    let combined_stream = futures::stream::select(
-        Box::pin(message_stream),
-        Box::pin(heartbeat_stream) as std::pin::Pin<Box<dyn Stream<Item = JsonRpcMessage> + Send>>,
+    let stream = EventsStream::new(
+        state.connection_hub.clone(),
+        client_id,
+        registration,
+        rx,
+        tx,
+        Duration::from_secs(state.heartbeat_interval_secs),
     );
 
-    // Map to SSE events
-    let event_stream = combined_stream.map(move |msg| {
-        let event_type = msg.method.as_deref().unwrap_or("message");
-        let data = serde_json::to_string(&msg).unwrap_or_default();
-        Ok::<_, Infallible>(Event::default().event(event_type).data(data))
-    });
-
-    // Wrap in a stream that cleans up on drop
-    let cleanup_stream = CleanupStream {
-        inner: Box::pin(event_stream),
-        hub,
-        client_id: client_id_for_cleanup,
-        cleaned_up: false,
-    };
-
-    Sse::new(cleanup_stream)
+    Sse::new(stream)
         .keep_alive(
             axum::response::sse::KeepAlive::new()
                 .interval(Duration::from_secs(15))
@@ -259,39 +215,106 @@ pub async fn sse_handler(
         .into_response()
 }
 
-/// Stream wrapper that cleans up connection on drop
-struct CleanupStream<S> {
-    inner: std::pin::Pin<Box<S>>,
-    hub: Arc<ConnectionHub>,
-    client_id: String,
-    cleaned_up: bool,
+fn to_event(message: &JsonRpcMessage) -> Event {
+    let event_type = message.method.as_deref().unwrap_or("message");
+    let data = serde_json::to_string(message).unwrap_or_default();
+    Event::default().event(event_type).data(data)
 }
 
-impl<S: Stream<Item = Result<Event, Infallible>> + Send> Stream for CleanupStream<S> {
-    type Item = Result<Event, Infallible>;
+/// The `/events` body: messages from the connection's channel plus a heartbeat (both flush
+/// held messages in as room frees up). It ends as soon as the hub signals this connection to
+/// close (held-message overflow, or a newer connection with the same client_id), so the
+/// client reconnects. On drop it unregisters exactly its own connection generation, handing
+/// the hub whatever was still queued in its channel so nothing undroppable is lost.
+struct EventsStream {
+    hub: Arc<ConnectionHub>,
+    client_id: String,
+    generation: u64,
+    rx: mpsc::Receiver<JsonRpcMessage>,
+    tx: SseSender,
+    heartbeat: tokio::time::Interval,
+    closed: Pin<Box<dyn Future<Output = ()> + Send>>,
+    ended: bool,
+}
 
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx)
+impl EventsStream {
+    fn new(
+        hub: Arc<ConnectionHub>,
+        client_id: String,
+        registration: SseRegistration,
+        rx: mpsc::Receiver<JsonRpcMessage>,
+        tx: SseSender,
+        heartbeat: Duration,
+    ) -> Self {
+        let mut signal = registration.closed;
+        Self {
+            hub,
+            client_id,
+            generation: registration.generation,
+            rx,
+            tx,
+            heartbeat: tokio::time::interval(heartbeat),
+            // Ends on `true`, or when the hub drops the sender (connection replaced/removed).
+            closed: Box::pin(async move {
+                let _ = signal.wait_for(|closed| *closed).await;
+            }),
+            ended: false,
+        }
     }
 }
 
-impl<S> Drop for CleanupStream<S> {
-    fn drop(&mut self) {
-        if !self.cleaned_up {
-            self.cleaned_up = true;
-            let hub = self.hub.clone();
-            let client_id = self.client_id.clone();
-            tokio::spawn(async move {
-                hub.unregister(&client_id).await;
-                tracing::info!(
-                    "SSE connection closed: client_id={}",
-                    &client_id[..8.min(client_id.len())]
-                );
-            });
+impl Stream for EventsStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.ended {
+            return Poll::Ready(None);
         }
+        if this.closed.as_mut().poll(cx).is_ready() {
+            this.ended = true;
+            return Poll::Ready(None);
+        }
+        match this.rx.poll_recv(cx) {
+            Poll::Ready(Some(message)) => {
+                // The read freed a slot: move held messages in.
+                this.hub.flush_pending(&this.client_id, this.generation, &this.tx);
+                return Poll::Ready(Some(Ok(to_event(&message))));
+            }
+            Poll::Ready(None) => {
+                this.ended = true;
+                return Poll::Ready(None);
+            }
+            Poll::Pending => {}
+        }
+        if this.heartbeat.poll_tick(cx).is_ready() {
+            // Also flushes messages held after the client had already drained the channel.
+            this.hub.flush_pending(&this.client_id, this.generation, &this.tx);
+            let ping = JsonRpcMessage::notification("ping", serde_json::json!({}));
+            return Poll::Ready(Some(Ok(to_event(&ping))));
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for EventsStream {
+    fn drop(&mut self) {
+        self.rx.close();
+        let mut leftovers = Vec::new();
+        while let Ok(message) = self.rx.try_recv() {
+            leftovers.push(message);
+        }
+        let hub = self.hub.clone();
+        let client_id = std::mem::take(&mut self.client_id);
+        let generation = self.generation;
+        tokio::spawn(async move {
+            hub.unregister_connection(&client_id, generation, leftovers).await;
+            tracing::info!(
+                "SSE connection closed: client_id={}, generation={}",
+                &client_id[..8.min(client_id.len())],
+                generation
+            );
+        });
     }
 }
 
@@ -551,4 +574,50 @@ pub struct ProgressUpdate {
     pub message: Option<String>,
     #[serde(default)]
     pub progress: Option<f32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection_hub::MAX_PENDING_PER_CLIENT;
+    use futures::StreamExt;
+    use serde_json::json;
+
+    fn terminal(id: &str) -> JsonRpcMessage {
+        JsonRpcMessage::notification("playbook/state", json!({"execution_id": id, "event_type": "playbook.completed"}))
+    }
+
+    /// Overflow ends the `/events` body at once (no heartbeat wait); dropping it hands the
+    /// held messages and the channel's undelivered ones to the client's next connection.
+    #[tokio::test]
+    async fn overflow_ends_the_events_stream_and_carries_messages_over() {
+        let hub = Arc::new(ConnectionHub::new());
+        let (tx, rx) = mpsc::channel(1);
+        let reg = hub.register_sse("c".into(), "s".into(), tx.clone()).await;
+        let generation = reg.generation;
+        let init = JsonRpcMessage::response(json!(1), json!({"clientId": "c"}));
+        assert!(hub.send_init("c", generation, init).await);
+        let mut stream = EventsStream::new(hub.clone(), "c".into(), reg, rx, tx, Duration::from_secs(3600));
+
+        // The channel holds init; then MAX held, then the overflowing one.
+        for i in 0..MAX_PENDING_PER_CLIENT {
+            assert!(hub.send_to_client("c", terminal(&i.to_string())).await.unwrap());
+        }
+        assert!(!hub.send_to_client("c", terminal("x")).await.unwrap());
+
+        let next = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("ends promptly");
+        assert!(next.is_none(), "the stream ends instead of yielding");
+        drop(stream);
+        for _ in 0..100 {
+            if !hub.is_connected("c").await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!hub.is_connected("c").await);
+        // The held ones are carried over; the stale init left in the channel is not.
+        assert_eq!(hub.carry_count("c"), MAX_PENDING_PER_CLIENT);
+    }
 }
