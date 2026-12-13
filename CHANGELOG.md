@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.26.0](https://github.com/noetl/gateway/compare/v3.25.1...v3.26.0) (2026-12-13)
+
+### Features
+
+* **sse:** ownership-checked per-execution event stream GET /events/executions/{id} ([47d3def](https://github.com/noetl/gateway/commit/47d3def927aac3a4ac462c658ebd902a83e86296)), closes [noetl/gui#15](https://github.com/noetl/gui/issues/15)
+
+### Bug Fixes
+
+* **sse:** bind /events client_id to its session and keep takeover delivery ordered (review round 6) ([f614f7e](https://github.com/noetl/gateway/commit/f614f7e9a44b10607ac30279ab980cd65c05ffdb))
+* **sse:** bound legacy feed queue and stream queued bytes (review round 2) ([9a14e0c](https://github.com/noetl/gateway/commit/9a14e0c911935dc08978d1b183203ccbf23fd6c9))
+* **sse:** deliver callback terminal state and result as one ordered pair (review round 9) ([1d89fea](https://github.com/noetl/gateway/commit/1d89fead8bcd0c9c8dfbf960aee4048643f8743c))
+* **sse:** disconnect a /events client whose held messages overflow instead of evicting them (review round 4) ([443097a](https://github.com/noetl/gateway/commit/443097abebc7423b7d7eeb8f71143124a1f0a639))
+* **sse:** generation-safe /events connections and carry-over of held messages on reconnect (review round 5) ([20b72bb](https://github.com/noetl/gateway/commit/20b72bbaba544f2253d459c8007d991dff1e4889))
+* **sse:** keep terminal events for slow clients and off the feed loop (review round 3) ([4d711cf](https://github.com/noetl/gateway/commit/4d711cffd15bd158881c3a522fadd0c377632b12))
+* **sse:** session-checked /events delivery, keep overflow message, cap /events connections (review round 7) ([7dda47e](https://github.com/noetl/gateway/commit/7dda47e44db7d466cdbcd7552167ee079881c70f))
+* **sse:** unregister /events on early handler drop, keep messages after overflow, bound channel+held (review round 8) ([c952433](https://github.com/noetl/gateway/commit/c9524333f76444f48f9cc70b7e6a87e692177d89))
+
 ## [3.25.1](https://github.com/noetl/gateway/compare/v3.25.0...v3.25.1) (2026-12-12)
 
 ### Bug Fixes
