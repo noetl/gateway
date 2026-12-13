@@ -497,28 +497,26 @@ pub async fn callback_handler(
     // ``handlePlaybookState`` flips the chat out of the
     // ``"Muno is planning…"`` state, and ``handlePlaybookResult``
     // then attaches the widget envelope.
-    // Only to a connection of the session that made the request (see
-    // `ConnectionHub::send_to_client_for_session`): another session holding the client_id
-    // counts as the client being absent.
-    let state_sent = state
+    // Both go as one pair to one connection of the session that made the request (see
+    // `ConnectionHub::send_pair_to_client_for_session`; another session holding the client_id
+    // counts as the client being absent): the result is never delivered ahead of, or without,
+    // the state, and the callback counts as delivered only if both were. Otherwise the request
+    // is kept so the client's reconnect (or the event feed) can still route it.
+    let sent = state
         .connection_hub
-        .send_to_client_for_session(&pending_request.client_id, &pending_request.session_token, state_message)
+        .send_pair_to_client_for_session(
+            &pending_request.client_id,
+            &pending_request.session_token,
+            state_message,
+            message,
+        )
         .await;
-    if state_sent {
+    if !sent {
+        // Client not registered, its channel is closed, or it is too far behind. The SPA's
+        // waitForExecutionCompletion(executionId) may not resolve until it reconnects. This
+        // is the fingerprint to grep for in post-incident triage.
         tracing::info!(
-            "Synthetic playbook/state delivered: request_id={}, execution_id={}, event_type={}",
-            &callback.request_id[..8.min(callback.request_id.len())],
-            &resolved_execution_id[..8.min(resolved_execution_id.len())],
-            state_event_type,
-        );
-    } else {
-        // Client not registered or its mpsc sender is already closed.
-        // The SPA's waitForExecutionCompletion(executionId) will never
-        // resolve for this execution — the browser will hang at
-        // "Muno is planning…" until the 15 s SSE-drop grace fires.
-        // This is the fingerprint to grep for in post-incident triage.
-        tracing::info!(
-            "Synthetic playbook/state NOT delivered (client absent): \
+            "Synthetic playbook/state + playbook/result NOT delivered: \
              request_id={}, execution_id={}, client_id={}, event_type={}",
             &callback.request_id[..8.min(callback.request_id.len())],
             &resolved_execution_id[..8.min(resolved_execution_id.len())],
@@ -526,12 +524,6 @@ pub async fn callback_handler(
             state_event_type,
         );
     }
-
-    // Send to client
-    let sent = state
-        .connection_hub
-        .send_to_client_for_session(&pending_request.client_id, &pending_request.session_token, message)
-        .await;
 
     if sent {
         tracing::info!(
@@ -765,6 +757,52 @@ pub(crate) mod tests {
         let result_msg = got.last().unwrap();
         assert_eq!(result_msg.method.as_deref(), Some("playbook/result"));
         assert_eq!(result_msg.params.as_ref().unwrap()["executionId"], "e1");
+    }
+
+    /// The Codex round-9 race: the synthetic terminal state is not delivered (the connection is
+    /// at its carry bound, so it is not even kept) and the connection is then drained and
+    /// replaced. The result must not be delivered without (or ahead of) its state: the
+    /// callback answers 202, the request is kept, and neither message of the pair reaches the
+    /// client. A retried callback on the new connection then delivers both, in order (200).
+    #[tokio::test]
+    async fn a_callback_whose_state_is_not_delivered_never_delivers_its_result() {
+        use crate::connection_hub::MAX_CARRY_PER_CLIENT;
+        let (kv, deleted) = mock_kv(vec![("r".into(), pending("c", "s", "e1"))]).await;
+        let hub = Arc::new(ConnectionHub::new());
+        let reg = hub.register_sse(Some("c".into()), "s".into(), 1).await;
+        assert!(hub.send_init("c", reg.generation, JsonRpcMessage::response(json!(1), json!({"clientId": "c"}))).await);
+        // Channel (init) + held reach the carry bound: nothing more is kept.
+        while 1 + hub.pending_count("c") < MAX_CARRY_PER_CLIENT {
+            let _ = hub.send_to_client("c", terminal("k")).await.unwrap();
+        }
+        let state = sse_state(hub.clone(), &kv, None);
+        assert_eq!(callback(&state, "r").await, axum::http::StatusCode::ACCEPTED);
+        assert!(deleted.lock().unwrap().is_empty(), "the request is kept");
+
+        // The connection drains and is replaced: nothing of e1 comes out of either.
+        let mut got: Vec<_> = std::iter::from_fn(|| reg.rx.try_recv().ok()).collect();
+        let back = hub.register_sse(Some("c".into()), "s".into(), SSE_CHANNEL_CAPACITY).await;
+        assert!(hub.send_init("c", back.generation, JsonRpcMessage::response(json!(1), json!({"clientId": "c"}))).await);
+        // Read everything carried over, letting held messages into the channel as it empties.
+        loop {
+            hub.flush_pending("c", back.generation);
+            let Ok(m) = back.rx.try_recv() else { break };
+            got.push(m);
+        }
+        assert_eq!(hub.pending_count("c"), 0);
+        let of_e1 = |m: &JsonRpcMessage| {
+            let p = m.params.as_ref();
+            p.and_then(|p| p.get("execution_id").or(p.get("executionId"))).and_then(|v| v.as_str()) == Some("e1")
+        };
+        assert!(!got.iter().any(of_e1), "no part of the pair was delivered");
+
+        // A retry (the request is still there) delivers the pair, state first.
+        assert_eq!(callback(&state, "r").await, axum::http::StatusCode::OK);
+        assert_eq!(deleted.lock().unwrap().as_slice(), ["r".to_string()]);
+        let pair: Vec<_> = std::iter::from_fn(|| back.rx.try_recv().ok()).filter(of_e1).collect();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0].method.as_deref(), Some("playbook/state"));
+        assert_eq!(pair[1].method.as_deref(), Some("playbook/result"));
     }
 
     /// A mock EHDB KV face over `entries` (key -> value, any bucket): `Get` and `Scan` answer

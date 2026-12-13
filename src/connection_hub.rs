@@ -485,6 +485,72 @@ impl SseConn {
         }
         Flush::Empty
     }
+
+    /// Send `message` on this connection (see [`ConnectionHub::send_sse`]) and say what became
+    /// of it.
+    fn send(&mut self, client_id: &str, message: JsonRpcMessage) -> SseSend {
+        let droppable = is_droppable(&message);
+        if self.overflowed && droppable {
+            return SseSend::Refused;
+        }
+        let message = match self.flush() {
+            Flush::Closed => return SseSend::Refused,
+            Flush::Backlog => message,
+            Flush::Empty if self.overflowed => message,
+            Flush::Empty => match self.try_send(message) {
+                Ok(()) => return SseSend::Delivered,
+                Err(mpsc::error::TrySendError::Closed(_)) => return SseSend::Refused,
+                Err(mpsc::error::TrySendError::Full(message)) => message,
+            },
+        };
+        if droppable {
+            if !self.awaiting_init || self.held.len() >= self.carried + MAX_PENDING_PER_CLIENT {
+                tracing::debug!(client_id = short(client_id), "SSE client channel full; dropped a droppable message");
+                return SseSend::Refused;
+            }
+            self.held.push_back(message);
+            return SseSend::Delivered;
+        }
+        if self.held.len() >= self.carried + MAX_PENDING_PER_CLIENT {
+            // Droppable messages held before init give way to an undroppable one.
+            self.held.retain(|m| !is_droppable(m));
+        }
+        let undelivered = self.undelivered();
+        let accept_limit = self.sender.max_capacity() + MAX_PENDING_PER_CLIENT;
+        if !self.overflowed && undelivered < accept_limit {
+            self.held.push_back(message);
+            return SseSend::Delivered;
+        }
+        let outcome = if undelivered < MAX_CARRY_PER_CLIENT {
+            // Never evict a held terminal state or result, nor lose this one: keep it in order;
+            // it is delivered when the client catches up, or carried over.
+            self.held.push_back(message);
+            SseSend::Kept
+        } else {
+            tracing::warn!(client_id = short(client_id), "SSE client too far behind; an undroppable message was not kept");
+            SseSend::Refused
+        };
+        if !self.overflowed && !self.reading_carry() {
+            self.overflowed = true;
+            self.close.send_replace(true);
+            tracing::warn!(
+                client_id = short(client_id),
+                "SSE client too far behind; disconnecting it so it reconnects"
+            );
+        }
+        outcome
+    }
+}
+
+/// What became of a message sent to an SSE connection.
+#[derive(Debug, PartialEq, Eq)]
+enum SseSend {
+    /// In the channel, or held within the accepted bound: reported delivered.
+    Delivered,
+    /// Not delivered, but held (in order) so it is delivered on catch-up or carried over.
+    Kept,
+    /// Not delivered and not kept (dropped, closed channel, or past the carry bound).
+    Refused,
 }
 
 impl ConnectionHub {
@@ -573,54 +639,37 @@ impl ConnectionHub {
         let Some(conn) = book.conns.get_mut(client_id).filter(|c| c.generation == generation) else {
             return false;
         };
-        let droppable = is_droppable(&message);
-        if conn.overflowed && droppable {
+        conn.send(client_id, message) == SseSend::Delivered
+    }
+
+    /// Send `first` then `second` on `client_id`'s connection `generation` as one pair, under
+    /// one hold of the SSE lock (call with the connections lock held, as [`Self::send_sse`]):
+    /// no reconnect, takeover or flush can come between them, and `second` never overtakes
+    /// `first`. Delivered (`true`) only if both are. When `first` is not delivered `second`
+    /// is not reported delivered either: it is kept right behind `first` when `first` was
+    /// kept (and there is room for both within [`MAX_CARRY_PER_CLIENT`]; else neither is
+    /// kept), and not kept at all when `first` was not.
+    fn send_sse_pair(&self, client_id: &str, generation: u64, first: JsonRpcMessage, second: JsonRpcMessage) -> bool {
+        let mut book = self.lock_sse();
+        let Some(conn) = book.conns.get_mut(client_id).filter(|c| c.generation == generation) else {
             return false;
-        }
-        let message = match conn.flush() {
-            Flush::Closed => return false,
-            Flush::Backlog => message,
-            Flush::Empty if conn.overflowed => message,
-            Flush::Empty => match conn.try_send(message) {
-                Ok(()) => return true,
-                Err(mpsc::error::TrySendError::Closed(_)) => return false,
-                Err(mpsc::error::TrySendError::Full(message)) => message,
-            },
         };
-        if droppable {
-            if !conn.awaiting_init || conn.held.len() >= conn.carried + MAX_PENDING_PER_CLIENT {
-                tracing::debug!(client_id = short(client_id), "SSE client channel full; dropped a droppable message");
-                return false;
+        match conn.send(client_id, first) {
+            SseSend::Delivered => conn.send(client_id, second) == SseSend::Delivered,
+            SseSend::Refused => false,
+            SseSend::Kept if is_droppable(&second) => false,
+            SseSend::Kept => {
+                if conn.undelivered() < MAX_CARRY_PER_CLIENT {
+                    conn.held.push_back(second);
+                } else {
+                    // No room for both: keep neither. `first` is the last held message (just
+                    // kept).
+                    conn.held.pop_back();
+                    tracing::warn!(client_id = short(client_id), "SSE client too far behind; a message pair was not kept");
+                }
+                false
             }
-            conn.held.push_back(message);
-            return true;
         }
-        if conn.held.len() >= conn.carried + MAX_PENDING_PER_CLIENT {
-            // Droppable messages held before init give way to an undroppable one.
-            conn.held.retain(|m| !is_droppable(m));
-        }
-        let undelivered = conn.undelivered();
-        let accept_limit = conn.sender.max_capacity() + MAX_PENDING_PER_CLIENT;
-        if !conn.overflowed && undelivered < accept_limit {
-            conn.held.push_back(message);
-            return true;
-        }
-        if undelivered < MAX_CARRY_PER_CLIENT {
-            // Never evict a held terminal state or result, nor lose this one: keep it in order;
-            // it is delivered when the client catches up, or carried over.
-            conn.held.push_back(message);
-        } else {
-            tracing::warn!(client_id = short(client_id), "SSE client too far behind; an undroppable message was not kept");
-        }
-        if !conn.overflowed && !conn.reading_carry() {
-            conn.overflowed = true;
-            conn.close.send_replace(true);
-            tracing::warn!(
-                client_id = short(client_id),
-                "SSE client too far behind; disconnecting it so it reconnects"
-            );
-        }
-        false
     }
 
     /// Register a new SSE connection with a channel of `capacity`, under `requested` client_id
@@ -817,6 +866,35 @@ impl ConnectionHub {
     pub async fn send_to_client_for_session(&self, client_id: &str, session_token: &str, message: JsonRpcMessage) -> bool {
         let expected = Some(session_token).filter(|t| !t.is_empty());
         self.send_checked(client_id, expected, message).await.unwrap_or(false)
+    }
+
+    /// Send a pending request's `first` then `second` (the callback's terminal
+    /// `playbook/state` then its `playbook/result`) to `client_id` as one pair, with the session
+    /// check of [`Self::send_to_client_for_session`]. Delivered (`true`) only if both are; on
+    /// an SSE connection both go to the same connection generation in order (see
+    /// [`Self::send_sse_pair`]), so `second` is never delivered ahead of, or without, `first`.
+    pub async fn send_pair_to_client_for_session(
+        &self,
+        client_id: &str,
+        session_token: &str,
+        first: JsonRpcMessage,
+        second: JsonRpcMessage,
+    ) -> bool {
+        let connections = self.connections.read().await;
+        let Some(conn) = connections.get(client_id) else {
+            return false;
+        };
+        if !session_token.is_empty() && session_token != conn.session_token {
+            tracing::debug!(
+                client_id = short(client_id),
+                "client_id is connected by another session; not delivering the request's messages"
+            );
+            return false;
+        }
+        match &conn.connection {
+            ConnectionType::Sse(_) => self.send_sse_pair(client_id, conn.generation, first, second),
+            ConnectionType::WebSocket(sender) => sender.send(first).is_ok() && sender.send(second).is_ok(),
+        }
     }
 
     async fn send_checked(&self, client_id: &str, session_token: Option<&str>, message: JsonRpcMessage) -> anyhow::Result<bool> {
@@ -1412,6 +1490,95 @@ mod tests {
         assert!(hub.send_to_client_for_session("client-1", "", result("e3")).await, "legacy record");
         assert_eq!(queued(&reg.rx), ["e2", "e3"]);
         assert!(!hub.send_to_client_for_session("nobody", "thief", result("e4")).await);
+    }
+
+    async fn pair(hub: &ConnectionHub, id: &str) -> bool {
+        hub.send_pair_to_client_for_session("client-1", "session", state(id, "playbook.completed"), result(id)).await
+    }
+
+    /// A pair both delivered reports `true`, state then result.
+    #[tokio::test]
+    async fn a_delivered_pair_goes_in_order() {
+        let (hub, reg) = hub_with_client(SSE_CHANNEL_CAPACITY).await;
+        assert!(pair(&hub, "e").await);
+        let got: Vec<_> = std::iter::from_fn(|| reg.rx.try_recv().ok()).collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].method.as_deref(), Some("playbook/state"));
+        assert_eq!(got[1].method.as_deref(), Some("playbook/result"));
+        assert!(!hub.send_pair_to_client_for_session("client-1", "other", state("o", "playbook.completed"), result("o")).await,
+            "another session's connection counts as absent");
+        assert!(reg.rx.try_recv().is_err());
+    }
+
+    /// A pair whose state is kept but not delivered (it overflows) is not delivered; its result
+    /// is kept right behind the state and both are carried over, in order.
+    #[tokio::test]
+    async fn a_pair_whose_state_is_kept_keeps_the_result_behind_it() {
+        let hub = ConnectionHub::new();
+        let reg = connect(&hub, 1).await;
+        fill(&hub, MAX_PENDING_PER_CLIENT).await;
+        assert!(!pair(&hub, "e").await);
+        assert!(hub.is_overflowed("client-1"));
+        assert_eq!(hub.pending_count("client-1"), MAX_PENDING_PER_CLIENT + 2);
+        reg.rx.close();
+        hub.unregister_connection("client-1", reg.generation).await;
+
+        let back = connect(&hub, SSE_CHANNEL_CAPACITY).await;
+        let got: Vec<_> = std::iter::from_fn(|| back.rx.try_recv().ok()).collect();
+        let n = got.len();
+        assert_eq!(n, MAX_PENDING_PER_CLIENT + 2);
+        assert_eq!(got[n - 2].method.as_deref(), Some("playbook/state"));
+        assert_eq!(execution_id(&got[n - 2]).as_deref(), Some("e"));
+        assert_eq!(got[n - 1].method.as_deref(), Some("playbook/result"));
+    }
+
+    /// Fill a capacity-1 connection until its undelivered messages number `MAX_CARRY_PER_CLIENT
+    /// - room` (overflowing it on the way).
+    async fn fill_to_room(hub: &ConnectionHub, room: usize) {
+        fill(hub, MAX_PENDING_PER_CLIENT).await;
+        // Channel 1 + held.
+        while 1 + hub.pending_count("client-1") < MAX_CARRY_PER_CLIENT - room {
+            assert!(!hub.send_to_client("client-1", result("k")).await.unwrap());
+        }
+        assert_eq!(1 + hub.pending_count("client-1"), MAX_CARRY_PER_CLIENT - room);
+    }
+
+    /// A pair whose state is refused (the carry bound is reached) is not delivered and its
+    /// result is not kept either; with room for the state only, neither is kept.
+    #[tokio::test]
+    async fn a_pair_without_room_keeps_neither() {
+        for room in [0, 1] {
+            let hub = ConnectionHub::new();
+            let reg = connect(&hub, 1).await;
+            fill_to_room(&hub, room).await;
+            let before = hub.pending_count("client-1");
+            assert!(!pair(&hub, "e").await, "room {room}");
+            assert_eq!(hub.pending_count("client-1"), before, "room {room}: neither kept");
+            reg.rx.close();
+            hub.unregister_connection("client-1", reg.generation).await;
+            let back = connect(&hub, SSE_CHANNEL_CAPACITY).await;
+            let got = queued(&back.rx);
+            assert!(!got.contains(&"e".to_string()), "room {room}: {got:?}");
+        }
+        // With room for both, both are kept.
+        let hub = ConnectionHub::new();
+        let _reg = connect(&hub, 1).await;
+        fill_to_room(&hub, 2).await;
+        let before = hub.pending_count("client-1");
+        assert!(!pair(&hub, "e").await);
+        assert_eq!(hub.pending_count("client-1"), before + 2);
+    }
+
+    /// A pair whose state is delivered (accepted) but whose result overflows reports not
+    /// delivered; the result is kept behind the state, as a single send would.
+    #[tokio::test]
+    async fn a_pair_whose_result_overflows_is_not_delivered() {
+        let hub = ConnectionHub::new();
+        let _reg = connect(&hub, 1).await;
+        fill(&hub, MAX_PENDING_PER_CLIENT - 1).await;
+        assert!(!pair(&hub, "e").await);
+        assert!(hub.is_overflowed("client-1"));
+        assert_eq!(hub.pending_count("client-1"), MAX_PENDING_PER_CLIENT + 1, "state and result held");
     }
 
     /// `/events` connections are limited per session and per pod; dropping a slot frees it.
