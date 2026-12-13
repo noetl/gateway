@@ -98,7 +98,8 @@ pub mod error_codes {
 /// [`MAX_PENDING_PER_CLIENT`]) and flushed as the client reads.
 pub const SSE_CHANNEL_CAPACITY: usize = 256;
 /// Undroppable messages (terminal `playbook/state`, `playbook/result`, responses) held per SSE
-/// client while its channel is full; past this, the oldest is dropped with a warning.
+/// client while its channel is full; past this, the client is disconnected (never an
+/// undroppable message evicted) and reconnects.
 pub const MAX_PENDING_PER_CLIENT: usize = 16;
 
 /// SSE sender channel (bounded, [`SSE_CHANNEL_CAPACITY`])
@@ -160,6 +161,10 @@ pub struct ConnectionHub {
     /// Undroppable messages waiting for room in an SSE client's full channel, at most
     /// [`MAX_PENDING_PER_CLIENT`] per client; removed on unregister.
     pending: Arc<std::sync::Mutex<HashMap<String, VecDeque<JsonRpcMessage>>>>,
+    /// SSE clients whose held-message cap overflowed: they are disconnected (their stream
+    /// ends once it polls again) so they reconnect instead of silently losing a terminal
+    /// state or playbook/result. Removed on unregister.
+    overflowed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// Outcome of flushing a client's pending messages into its channel.
@@ -178,6 +183,7 @@ impl ConnectionHub {
             connections: Arc::new(RwLock::new(HashMap::new())),
             session_clients: Arc::new(RwLock::new(HashMap::new())),
             pending: Arc::default(),
+            overflowed: Arc::default(),
         }
     }
 
@@ -220,6 +226,12 @@ impl ConnectionHub {
         }
     }
 
+    /// Was client_id disconnected because its held messages overflowed? Its SSE stream
+    /// ends when it next checks, and the client reconnects.
+    pub fn is_overflowed(&self, client_id: &str) -> bool {
+        self.overflowed.lock().unwrap_or_else(|e| e.into_inner()).contains(client_id)
+    }
+
     /// Messages held for `client_id` (tests and diagnostics).
     pub fn pending_count(&self, client_id: &str) -> usize {
         self.lock_pending().get(client_id).map_or(0, VecDeque::len)
@@ -231,6 +243,9 @@ impl ConnectionHub {
     /// race the hold.
     fn send_sse(&self, client_id: &str, sender: &SseSender, message: JsonRpcMessage) -> bool {
         let mut pending = self.lock_pending();
+        if self.is_overflowed(client_id) {
+            return false;
+        }
         let message = match Self::flush_locked(&mut pending, client_id, sender) {
             Flush::Closed => return false,
             Flush::Backlog => message,
@@ -248,11 +263,16 @@ impl ConnectionHub {
         let queue = pending.entry(client_id.to_string()).or_default();
         queue.push_back(message);
         if queue.len() > MAX_PENDING_PER_CLIENT {
-            queue.pop_front();
+            // Never evict a held terminal state or result: drop the whole held queue and
+            // disconnect the client. Sends now report false, so a callback keeps its
+            // request for the client's reconnection instead of recording it as delivered.
+            pending.remove(client_id);
+            self.overflowed.lock().unwrap_or_else(|e| e.into_inner()).insert(client_id.to_string());
             tracing::warn!(
                 client_id = short,
-                "SSE client too far behind; dropped its oldest held message"
+                "SSE client too far behind; disconnecting it so it reconnects"
             );
+            return false;
         }
         true
     }
@@ -313,6 +333,7 @@ impl ConnectionHub {
     pub async fn unregister(&self, client_id: &str) {
         let mut connections = self.connections.write().await;
         self.lock_pending().remove(client_id);
+        self.overflowed.lock().unwrap_or_else(|e| e.into_inner()).remove(client_id);
         if let Some(conn) = connections.remove(client_id) {
             // Remove from session mapping
             let mut session_clients = self.session_clients.write().await;
@@ -482,7 +503,12 @@ mod tests {
         for i in 0..(MAX_PENDING_PER_CLIENT + 10) {
             hub.send_to_client("client-1", state(&i.to_string(), "playbook.completed")).await.unwrap();
         }
-        assert_eq!(hub.pending_count("client-1"), MAX_PENDING_PER_CLIENT);
+        assert!(hub.is_overflowed("client-1"), "overflow disconnects the client");
+        assert_eq!(hub.pending_count("client-1"), 0, "held messages are released with the client");
+        assert!(!hub.send_to_client("client-1", state("9", "playbook.completed")).await.unwrap(),
+            "an overflowed client reports not delivered");
+        hub.unregister("client-1").await;
+        assert!(!hub.is_overflowed("client-1"));
     }
 
     /// Held messages are released on unregister, and a closed channel holds nothing.

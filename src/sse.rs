@@ -202,8 +202,14 @@ pub async fn sse_handler(
     let (flush_hub, flush_id, flush_tx) = (hub.clone(), client_id.clone(), tx.clone());
     let message_stream = async_stream::stream! {
         while let Some(message) = rx.recv().await {
+            if flush_hub.is_overflowed(&flush_id) {
+                break;
+            }
             yield message;
             flush_hub.flush_pending(&flush_id, &flush_tx);
+            if flush_hub.is_overflowed(&flush_id) {
+                break;
+            }
         }
     };
 
@@ -214,6 +220,9 @@ pub async fn sse_handler(
         let mut interval = tokio::time::interval(Duration::from_secs(heartbeat_interval));
         loop {
             interval.tick().await;
+            if beat_hub.is_overflowed(&beat_id) {
+                break;
+            }
             beat_hub.flush_pending(&beat_id, &tx);
             let ping = JsonRpcMessage::notification("ping", serde_json::json!({}));
             yield ping;
