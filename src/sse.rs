@@ -18,7 +18,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use crate::connection_hub::{ConnectionHub, JsonRpcMessage, SseReceiver, SseRegistration, SSE_CHANNEL_CAPACITY};
+use crate::connection_hub::{
+    ConnectionHub, JsonRpcMessage, SseLimit, SseReceiver, SseRegistration, SseSlot, MAX_SSE_CONNECTIONS,
+    MAX_SSE_CONNECTIONS_PER_SESSION, SSE_CHANNEL_CAPACITY, SSE_LIMIT_RETRY_AFTER_SECS,
+};
 use crate::request_store::{PendingRequest, RequestStore};
 use crate::session_cache::SessionCache;
 
@@ -127,6 +130,13 @@ pub async fn sse_handler(
         }
     };
 
+    // Count the connection against the per-session and per-pod limits before opening the
+    // stream; the slot is released when the stream ends.
+    let slot = match state.connection_hub.acquire_sse_slot(&params.session_token) {
+        Ok(slot) => slot,
+        Err(limit) => return too_many_connections(limit),
+    };
+
     // Register the connection on a bounded channel (see `ConnectionHub::send_to_client` for
     // the overflow policy), one generation per connection. The requested client_id is reused
     // only if it is not another session's; otherwise the hub assigns a fresh one, which the
@@ -195,6 +205,7 @@ pub async fn sse_handler(
         state.connection_hub.clone(),
         registration,
         Duration::from_secs(state.heartbeat_interval_secs),
+        slot,
     );
 
     Sse::new(stream)
@@ -203,6 +214,23 @@ pub async fn sse_handler(
                 .interval(Duration::from_secs(15))
                 .text("ping"),
         )
+        .into_response()
+}
+
+/// 429 with `Retry-After` for a `/events` connection over a limit.
+fn too_many_connections(limit: SseLimit) -> axum::response::Response {
+    let (scope, max) = match limit {
+        SseLimit::Session => ("session", MAX_SSE_CONNECTIONS_PER_SESSION),
+        SseLimit::Pod => ("pod", MAX_SSE_CONNECTIONS),
+    };
+    tracing::warn!(scope, max, "/events connection limit reached; answered 429");
+    (
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        [(axum::http::header::RETRY_AFTER, SSE_LIMIT_RETRY_AFTER_SECS.to_string())],
+        axum::Json(serde_json::json!({
+            "error": format!("too many /events connections for this {scope} (max {max})"),
+        })),
+    )
         .into_response()
 }
 
@@ -232,10 +260,13 @@ struct EventsStream {
     heartbeat: tokio::time::Interval,
     closed: Pin<Box<dyn Future<Output = ()> + Send>>,
     ended: bool,
+    /// This connection's count against the `/events` limits; released once the drop's
+    /// unregister has run.
+    slot: Option<SseSlot>,
 }
 
 impl EventsStream {
-    fn new(hub: Arc<ConnectionHub>, registration: SseRegistration, heartbeat: Duration) -> Self {
+    fn new(hub: Arc<ConnectionHub>, registration: SseRegistration, heartbeat: Duration, slot: SseSlot) -> Self {
         let mut signal = registration.closed;
         Self {
             hub,
@@ -248,6 +279,7 @@ impl EventsStream {
                 let _ = signal.wait_for(|closed| *closed).await;
             }),
             ended: false,
+            slot: Some(slot),
         }
     }
 }
@@ -293,8 +325,10 @@ impl Drop for EventsStream {
         let hub = self.hub.clone();
         let client_id = std::mem::take(&mut self.client_id);
         let generation = self.generation;
+        let slot = self.slot.take();
         tokio::spawn(async move {
             hub.unregister_connection(&client_id, generation).await;
+            drop(slot);
             tracing::info!(
                 "SSE connection closed: client_id={}, generation={}",
                 &client_id[..8.min(client_id.len())],
@@ -442,11 +476,13 @@ pub async fn callback_handler(
     // ``handlePlaybookState`` flips the chat out of the
     // ``"Muno is planning…"`` state, and ``handlePlaybookResult``
     // then attaches the widget envelope.
+    // Only to a connection of the session that made the request (see
+    // `ConnectionHub::send_to_client_for_session`): another session holding the client_id
+    // counts as the client being absent.
     let state_sent = state
         .connection_hub
-        .send_to_client(&pending_request.client_id, state_message)
-        .await
-        .unwrap_or(false);
+        .send_to_client_for_session(&pending_request.client_id, &pending_request.session_token, state_message)
+        .await;
     if state_sent {
         tracing::info!(
             "Synthetic playbook/state delivered: request_id={}, execution_id={}, event_type={}",
@@ -473,9 +509,8 @@ pub async fn callback_handler(
     // Send to client
     let sent = state
         .connection_hub
-        .send_to_client(&pending_request.client_id, message)
-        .await
-        .unwrap_or(false);
+        .send_to_client_for_session(&pending_request.client_id, &pending_request.session_token, message)
+        .await;
 
     if sent {
         tracing::info!(
@@ -540,7 +575,7 @@ pub async fn progress_handler(
     // Send to client
     let _ = state
         .connection_hub
-        .send_to_client(&pending_request.client_id, message)
+        .send_to_client_for_session(&pending_request.client_id, &pending_request.session_token, message)
         .await;
 
     (
@@ -563,7 +598,7 @@ pub struct ProgressUpdate {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::connection_hub::MAX_PENDING_PER_CLIENT;
     use futures::StreamExt;
@@ -582,7 +617,8 @@ mod tests {
         let generation = reg.generation;
         let init = JsonRpcMessage::response(json!(1), json!({"clientId": "c"}));
         assert!(hub.send_init("c", generation, init).await);
-        let mut stream = EventsStream::new(hub.clone(), reg, Duration::from_secs(3600));
+        let slot = hub.acquire_sse_slot("s").unwrap();
+        let mut stream = EventsStream::new(hub.clone(), reg, Duration::from_secs(3600), slot);
 
         // The channel holds init; then MAX held, then the overflowing one.
         for i in 0..MAX_PENDING_PER_CLIENT {
@@ -602,8 +638,16 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(!hub.is_connected("c").await);
-        // The held ones are carried over; the stale init left in the channel is not.
-        assert_eq!(hub.carry_count("c"), MAX_PENDING_PER_CLIENT);
+        // The held ones and the overflowing one are carried over; the stale init left in the
+        // channel is not.
+        assert_eq!(hub.carry_count("c"), MAX_PENDING_PER_CLIENT + 1);
+        for _ in 0..100 {
+            if hub.sse_slot_counts("s") == (0, 0) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hub.sse_slot_counts("s"), (0, 0), "the slot is released after unregister");
     }
 
     /// When a newer connection takes over, the old `/events` body ends and its late drop
@@ -614,9 +658,10 @@ mod tests {
         let old = hub.register_sse(Some("c".into()), "s".into(), 2).await;
         assert!(hub.send_init("c", old.generation, JsonRpcMessage::response(json!(1), json!({"clientId": "c"}))).await);
         assert!(hub.send_to_client("c", terminal("t")).await.unwrap());
-        let mut stream = EventsStream::new(hub.clone(), old, Duration::from_secs(3600));
+        let slot = hub.acquire_sse_slot("s").unwrap();
+        let mut stream = EventsStream::new(hub.clone(), old, Duration::from_secs(3600), slot);
 
-        let new = hub.register_sse(Some("c".into()), "s".into(), SSE_CHANNEL_CAPACITY).await;
+        let new =hub.register_sse(Some("c".into()), "s".into(), SSE_CHANNEL_CAPACITY).await;
         assert!(hub.send_init("c", new.generation, JsonRpcMessage::response(json!(1), json!({"clientId": "c"}))).await);
         let next = tokio::time::timeout(Duration::from_secs(1), stream.next()).await.expect("ends promptly");
         assert!(next.is_none());
@@ -629,6 +674,183 @@ mod tests {
         assert_eq!(got.len(), 2, "init, then the terminal once: {got:?}");
         assert_eq!(got[1].params.as_ref().unwrap()["execution_id"], "t");
         assert_eq!(hub.carry_count("c"), 0);
+    }
+
+    /// A mock EHDB KV face over `entries` (key -> value, any bucket): `Get` and `Scan` answer
+    /// from it, `Delete` removes and records the key, everything else answers ok. Returns the
+    /// address and the deleted keys.
+    pub(crate) async fn mock_kv(
+        entries: Vec<(String, String)>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let store = Arc::new(std::sync::Mutex::new(entries));
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = deleted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (store, seen) = (store.clone(), seen.clone());
+                tokio::spawn(async move {
+                    loop {
+                        let mut len = [0u8; 4];
+                        if sock.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
+                        if sock.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        let req: serde_json::Value = serde_json::from_slice(&buf).unwrap_or_default();
+                        let reply = {
+                            let mut store = store.lock().unwrap();
+                            if let Some(key) = req["Get"]["key"].as_str() {
+                                match store.iter().find(|(k, _)| k == key) {
+                                    Some((_, v)) => json!({"ok": true, "value": v}),
+                                    None => json!({"ok": true}),
+                                }
+                            } else if req.get("Scan").is_some() {
+                                json!({"ok": true, "entries": *store})
+                            } else if let Some(key) = req["Delete"]["key"].as_str() {
+                                store.retain(|(k, _)| k != key);
+                                seen.lock().unwrap().push(key.to_string());
+                                json!({"ok": true})
+                            } else {
+                                json!({"ok": true})
+                            }
+                        };
+                        let body = serde_json::to_vec(&reply).unwrap();
+                        let _ = sock.write_all(&(body.len() as u32).to_be_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    }
+                });
+            }
+        });
+        (addr, deleted)
+    }
+
+    pub(crate) fn pending(client_id: &str, session: &str, execution_id: &str) -> String {
+        serde_json::to_string(&PendingRequest {
+            client_id: client_id.into(),
+            session_token: session.into(),
+            execution_id: execution_id.into(),
+            playbook_path: "p".into(),
+            created_at: 0,
+        })
+        .unwrap()
+    }
+
+    fn sse_state(hub: Arc<ConnectionHub>, kv: &str, guests: Option<Arc<crate::guest::GuestSessions>>) -> Arc<SseState> {
+        Arc::new(SseState {
+            connection_hub: hub,
+            request_store: Arc::new(RequestStore::new("requests".into(), 300, kv)),
+            session_cache: Arc::new(SessionCache::new("sessions".into(), 300, kv)),
+            heartbeat_interval_secs: 3600,
+            guests,
+        })
+    }
+
+    async fn callback(state: &Arc<SseState>, request_id: &str) -> axum::http::StatusCode {
+        let body = WorkerCallback {
+            request_id: request_id.into(),
+            execution_id: None,
+            status: "COMPLETED".into(),
+            data: json!({"ok": true}),
+            error: None,
+        };
+        callback_handler(State(state.clone()), axum::Json(body)).await.into_response().status()
+    }
+
+    /// A callback reaches the request's client_id only on a connection of the session that
+    /// made the request: another session's connection counts as absent (202, the request is
+    /// kept). A legacy request (no recorded session) is still delivered.
+    #[tokio::test]
+    async fn callbacks_are_delivered_only_to_the_requesting_session() {
+        let (kv, deleted) = mock_kv(vec![
+            ("r-victim".into(), pending("c", "victim", "e1")),
+            ("r-mine".into(), pending("c", "thief", "e2")),
+            ("r-legacy".into(), pending("c", "", "e3")),
+        ])
+        .await;
+        let hub = Arc::new(ConnectionHub::new());
+        let reg = hub.register_sse(Some("c".into()), "thief".into(), SSE_CHANNEL_CAPACITY).await;
+        assert!(hub.send_init("c", reg.generation, JsonRpcMessage::response(json!(1), json!({"clientId": "c"}))).await);
+        let _ = reg.rx.try_recv();
+        let state = sse_state(hub.clone(), &kv, None);
+
+        assert_eq!(callback(&state, "r-victim").await, axum::http::StatusCode::ACCEPTED);
+        assert!(reg.rx.try_recv().is_err(), "nothing reaches the other session");
+        assert!(deleted.lock().unwrap().is_empty(), "the victim's request is kept");
+
+        assert_eq!(callback(&state, "r-mine").await, axum::http::StatusCode::OK);
+        assert_eq!(callback(&state, "r-legacy").await, axum::http::StatusCode::OK);
+        let got: Vec<_> = std::iter::from_fn(|| reg.rx.try_recv().ok())
+            .filter(|m| m.method.as_deref() == Some("playbook/result"))
+            .map(|m| m.params.unwrap()["executionId"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(got, ["e2", "e3"]);
+        assert_eq!(*deleted.lock().unwrap(), ["r-mine", "r-legacy"]);
+    }
+
+    /// Progress goes only to a connection of the requesting session.
+    #[tokio::test]
+    async fn progress_is_delivered_only_to_the_requesting_session() {
+        let (kv, _) = mock_kv(vec![("r".into(), pending("c", "victim", "e1"))]).await;
+        let hub = Arc::new(ConnectionHub::new());
+        let reg = hub.register_sse(Some("c".into()), "thief".into(), SSE_CHANNEL_CAPACITY).await;
+        assert!(hub.send_init("c", reg.generation, JsonRpcMessage::response(json!(1), json!({"clientId": "c"}))).await);
+        let _ = reg.rx.try_recv();
+        let state = sse_state(hub, &kv, None);
+        let update = ProgressUpdate { request_id: "r".into(), execution_id: None, step: None, message: None, progress: Some(0.5) };
+        let _ = progress_handler(State(state), axum::Json(update)).await.into_response();
+        assert!(reg.rx.try_recv().is_err());
+    }
+
+    /// Past the per-session `/events` limit the handler answers 429 with `Retry-After`
+    /// before opening a stream; a freed slot lets the next connection in.
+    #[tokio::test]
+    async fn events_over_the_session_limit_get_429() {
+        let guests = Arc::new(crate::guest::test_sessions(&["p"]));
+        let (token, _, _) = guests.mint_at(crate::guest::now_secs());
+        let hub = Arc::new(ConnectionHub::with_sse_limits(1, 10));
+        let (kv, _) = mock_kv(Vec::new()).await;
+        let state = sse_state(hub.clone(), &kv, Some(guests));
+        let params = || Query(SseParams { session_token: token.clone(), client_id: None });
+
+        let held = hub.acquire_sse_slot(&token).unwrap();
+        let resp = sse_handler(State(state.clone()), params()).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], SSE_LIMIT_RETRY_AFTER_SECS.to_string());
+        assert_eq!(hub.connection_count().await, 0, "no connection registered");
+        assert_eq!(hub.sse_slot_counts(&token), (1, 1));
+
+        drop(held);
+        let resp = sse_handler(State(state), params()).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(hub.sse_slot_counts(&token), (1, 1), "the open stream holds its slot");
+        drop(resp);
+        for _ in 0..100 {
+            if hub.sse_slot_counts(&token) == (0, 0) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hub.sse_slot_counts(&token), (0, 0), "released when the stream ends");
+        assert_eq!(hub.connection_count().await, 0);
+    }
+
+    /// Past the per-pod `/events` limit the handler answers 429 too.
+    #[tokio::test]
+    async fn events_over_the_pod_limit_get_429() {
+        let guests = Arc::new(crate::guest::test_sessions(&["p"]));
+        let (token, _, _) = guests.mint_at(crate::guest::now_secs());
+        let hub = Arc::new(ConnectionHub::with_sse_limits(10, 1));
+        let (kv, _) = mock_kv(Vec::new()).await;
+        let state = sse_state(hub.clone(), &kv, Some(guests));
+        let _other = hub.acquire_sse_slot("someone-else").unwrap();
+        let resp = sse_handler(State(state), Query(SseParams { session_token: token, client_id: None })).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().contains_key(axum::http::header::RETRY_AFTER));
     }
 
     /// Pending-request recovery lists only the caller's session's requests.

@@ -450,7 +450,10 @@ async fn deliver_legacy(
         return;
     }
     for (_, pending) in request_store.get_by_execution(execution_id).await {
-        let _ = connection_hub.send_to_client(&pending.client_id, message.clone()).await;
+        // Only to a connection of the session that made the request.
+        let _ = connection_hub
+            .send_to_client_for_session(&pending.client_id, &pending.session_token, message.clone())
+            .await;
     }
 }
 
@@ -720,6 +723,37 @@ mod tests {
         let drained = pending.drain();
         assert_eq!(drained.len(), 1);
         assert_eq!(event_type(&drained[0].1), "playbook.completed");
+    }
+
+    /// Legacy delivery reaches a request's client_id only on a connection of the session that
+    /// made the request; a legacy record (no session) is still delivered.
+    #[tokio::test]
+    async fn legacy_delivery_skips_another_sessions_connection() {
+        use crate::sse::tests::{mock_kv, pending};
+        let (kv, _) = mock_kv(vec![
+            ("r1".into(), pending("c", "victim", "90")),
+            ("r2".into(), pending("c", "", "91")),
+        ])
+        .await;
+        let store = Arc::new(RequestStore::new("requests".into(), 300, &kv));
+        let hub = Arc::new(ConnectionHub::new());
+        let reg = hub.register_sse(Some("c".into()), "thief".into(), crate::connection_hub::SSE_CHANNEL_CAPACITY).await;
+        let init = JsonRpcMessage::response(serde_json::json!(1), serde_json::json!({"clientId": "c"}));
+        assert!(hub.send_init("c", reg.generation, init).await);
+        let _ = reg.rx.try_recv();
+        let terminal = |id: &str| {
+            crate::playbook_state::build_state_message(
+                None,
+                &serde_json::json!({"event_type": "playbook.completed", "execution_id": id}),
+            )
+            .unwrap()
+        };
+
+        deliver_legacy("90", terminal("90"), &store, &hub).await;
+        assert!(reg.rx.try_recv().is_err(), "nothing reaches the other session");
+        deliver_legacy("91", terminal("91"), &store, &hub).await;
+        let got = reg.rx.try_recv().expect("legacy record delivered");
+        assert_eq!(got.params.unwrap()["execution_id"], "91");
     }
 
     /// A stalled legacy route (full queue) never blocks the execution streams.

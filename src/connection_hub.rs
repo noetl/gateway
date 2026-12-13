@@ -100,13 +100,22 @@ pub mod error_codes {
 /// [`MAX_PENDING_PER_CLIENT`]) and flushed as the client reads.
 pub const SSE_CHANNEL_CAPACITY: usize = 256;
 /// New undroppable messages (terminal `playbook/state`, `playbook/result`, responses) held per
-/// SSE connection while its channel is full. Past this, the connection is told to end (held
-/// messages are kept and carried over to the client's reconnection) and the message that
-/// overflowed is reported not delivered.
+/// SSE connection while its channel is full (droppable messages held before init do not
+/// count: they are dropped first). Past this, the connection is told to end: the message that
+/// overflowed is held too (so the held list may exceed this by one), everything held is
+/// carried over to the client's reconnection, and the overflowing message is reported not
+/// delivered (a callback keeps its request).
 pub const MAX_PENDING_PER_CLIENT: usize = 16;
-/// Most undelivered messages carried over per client_id between connections; past this the
-/// oldest are dropped (only a client that never reads gets here).
-pub const MAX_CARRY_PER_CLIENT: usize = SSE_CHANNEL_CAPACITY + MAX_PENDING_PER_CLIENT;
+/// Most undelivered messages carried over per client_id between connections (a full channel,
+/// a full hold and the overflowing message); past this the oldest are dropped (only a client
+/// that never reads gets here).
+pub const MAX_CARRY_PER_CLIENT: usize = SSE_CHANNEL_CAPACITY + MAX_PENDING_PER_CLIENT + 1;
+/// Most concurrent `/events` connections per session token; past this `/events` answers 429.
+pub const MAX_SSE_CONNECTIONS_PER_SESSION: usize = 16;
+/// Most concurrent `/events` connections per pod; past this `/events` answers 429.
+pub const MAX_SSE_CONNECTIONS: usize = 4096;
+/// `Retry-After` (seconds) of a 429 from `/events` when a connection limit is reached.
+pub const SSE_LIMIT_RETRY_AFTER_SECS: u64 = 5;
 /// Most client_ids with carried-over messages; past this the oldest entry is evicted.
 pub const MAX_CARRY_CLIENTS: usize = 1024;
 /// How long carried-over messages wait for the client to reconnect.
@@ -339,6 +348,58 @@ fn short(id: &str) -> &str {
     &id[..8.min(id.len())]
 }
 
+/// Which `/events` connection limit refused a new connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseLimit {
+    /// [`MAX_SSE_CONNECTIONS_PER_SESSION`]
+    Session,
+    /// [`MAX_SSE_CONNECTIONS`]
+    Pod,
+}
+
+#[derive(Default)]
+struct SlotCounts {
+    total: usize,
+    per_session: HashMap<String, usize>,
+}
+
+/// Concurrent `/events` connection counts, per session and per pod.
+struct SseSlots {
+    per_session: usize,
+    total: usize,
+    counts: std::sync::Mutex<SlotCounts>,
+}
+
+impl SseSlots {
+    fn new(per_session: usize, total: usize) -> Self {
+        Self { per_session, total, counts: std::sync::Mutex::default() }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotCounts> {
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// One counted `/events` connection; the count is released when this is dropped (when the
+/// connection's stream ends and unregisters, or when the handler bails out before streaming).
+pub struct SseSlot {
+    slots: Arc<SseSlots>,
+    session_token: String,
+}
+
+impl Drop for SseSlot {
+    fn drop(&mut self) {
+        let mut counts = self.slots.lock();
+        counts.total = counts.total.saturating_sub(1);
+        if let Some(n) = counts.per_session.get_mut(&self.session_token) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.per_session.remove(&self.session_token);
+            }
+        }
+    }
+}
+
 /// Connection hub for managing client connections
 #[derive(Clone)]
 pub struct ConnectionHub {
@@ -350,6 +411,8 @@ pub struct ConnectionHub {
     /// SSE delivery state per connection generation, plus the carry-over store. Locked
     /// after (never while awaiting) the async locks above.
     sse: Arc<std::sync::Mutex<SseBook>>,
+    /// Concurrent `/events` connection limits.
+    slots: Arc<SseSlots>,
 }
 
 /// Outcome of flushing a connection's held messages into its channel.
@@ -388,12 +451,41 @@ impl SseConn {
 
 impl ConnectionHub {
     pub fn new() -> Self {
+        Self::with_sse_limits(MAX_SSE_CONNECTIONS_PER_SESSION, MAX_SSE_CONNECTIONS)
+    }
+
+    /// A hub allowing `per_session` concurrent `/events` connections per session token and
+    /// `total` per pod.
+    pub fn with_sse_limits(per_session: usize, total: usize) -> Self {
         Self {
             connections: Arc::new(RwLock::new(HashMap::new())),
             session_clients: Arc::new(RwLock::new(HashMap::new())),
             next_generation: Arc::new(AtomicU64::new(1)),
             sse: Arc::default(),
+            slots: Arc::new(SseSlots::new(per_session, total)),
         }
+    }
+
+    /// Count a new `/events` connection of `session_token`, or say which limit refuses it.
+    /// Take the slot before opening the stream and keep it for the stream's life.
+    pub fn acquire_sse_slot(&self, session_token: &str) -> Result<SseSlot, SseLimit> {
+        let mut counts = self.slots.lock();
+        if counts.total >= self.slots.total {
+            return Err(SseLimit::Pod);
+        }
+        let n = counts.per_session.get(session_token).copied().unwrap_or(0);
+        if n >= self.slots.per_session {
+            return Err(SseLimit::Session);
+        }
+        counts.total += 1;
+        counts.per_session.insert(session_token.to_string(), n + 1);
+        Ok(SseSlot { slots: self.slots.clone(), session_token: session_token.to_string() })
+    }
+
+    /// Counted `/events` connections: (this session's, the pod's) (tests and diagnostics).
+    pub fn sse_slot_counts(&self, session_token: &str) -> (usize, usize) {
+        let counts = self.slots.lock();
+        (counts.per_session.get(session_token).copied().unwrap_or(0), counts.total)
     }
 
     fn lock_sse(&self) -> std::sync::MutexGuard<'_, SseBook> {
@@ -426,11 +518,12 @@ impl ConnectionHub {
     }
 
     /// Send to a bounded SSE channel without waiting. Held messages go first, so order is
-    /// kept. Until init is sent every message is held. When there is no room, a droppable
-    /// message is dropped (`false`); any other is held (`true`) up to the connection's cap.
-    /// Hitting the cap ends the connection (held messages are kept for the reconnection) and
-    /// reports `false`, so a callback keeps its request. Call with the connections lock held,
-    /// so an unregister cannot race the hold.
+    /// kept. Until init is sent every message is held, but droppable ones never count toward
+    /// the cap: they are dropped first. When there is no room, a droppable message is dropped
+    /// (`false`); any other is held (`true`) up to the connection's cap. Hitting the cap ends
+    /// the connection: the overflowing message is held too (one past the cap), everything held
+    /// is carried over to the reconnection, and `false` is reported, so a callback keeps its
+    /// request. Call with the connections lock held, so an unregister cannot race the hold.
     fn send_sse(&self, client_id: &str, generation: u64, message: JsonRpcMessage) -> bool {
         let mut book = self.lock_sse();
         let Some(conn) = book.conns.get_mut(client_id).filter(|c| c.generation == generation) else {
@@ -457,8 +550,14 @@ impl ConnectionHub {
             if droppable {
                 return false;
             }
-            // Never evict a held terminal state or result: end the connection, keep what is
-            // held for its reconnection, and report this message not delivered.
+            // Droppable messages held before init give way to an undroppable one.
+            conn.held.retain(|m| !is_droppable(m));
+        }
+        if conn.held.len() >= conn.cap {
+            // Never evict a held terminal state or result, nor lose this one: hold it too (one
+            // past the cap), end the connection so everything held is carried over to its
+            // reconnection, and report this message not delivered.
+            conn.held.push_back(message);
             conn.overflowed = true;
             conn.close.send_replace(true);
             tracing::warn!(
@@ -652,8 +751,28 @@ impl ConnectionHub {
 
     /// Send message to specific client
     pub async fn send_to_client(&self, client_id: &str, message: JsonRpcMessage) -> anyhow::Result<bool> {
+        self.send_checked(client_id, None, message).await
+    }
+
+    /// Send a pending request's message to `client_id` only if its connection belongs to
+    /// `session_token` (the session that made the request). An empty `session_token` (a
+    /// request recorded before sessions were stored) skips the check. A connection of another
+    /// session is treated as absent (`false`), so a callback keeps its request.
+    pub async fn send_to_client_for_session(&self, client_id: &str, session_token: &str, message: JsonRpcMessage) -> bool {
+        let expected = Some(session_token).filter(|t| !t.is_empty());
+        self.send_checked(client_id, expected, message).await.unwrap_or(false)
+    }
+
+    async fn send_checked(&self, client_id: &str, session_token: Option<&str>, message: JsonRpcMessage) -> anyhow::Result<bool> {
         let connections = self.connections.read().await;
         if let Some(conn) = connections.get(client_id) {
+            if session_token.is_some_and(|t| t != conn.session_token) {
+                tracing::debug!(
+                    client_id = short(client_id),
+                    "client_id is connected by another session; not delivering the request's message"
+                );
+                return Ok(false);
+            }
             match &conn.connection {
                 ConnectionType::Sse(_) => {
                     if self.send_sse(client_id, conn.generation, message) {
@@ -853,7 +972,8 @@ mod tests {
     }
 
     /// Overflow signals the stream to end at once, reports the overflowing message (and any
-    /// later one) not delivered, and evicts nothing already held.
+    /// later one) not delivered, evicts nothing already held, and holds the overflowing
+    /// message too (one past the cap).
     #[tokio::test]
     async fn overflow_ends_the_connection_and_keeps_held_messages() {
         let hub = ConnectionHub::new();
@@ -867,8 +987,9 @@ mod tests {
             .expect("the stream is told to end promptly")
             .unwrap();
         assert!(hub.is_overflowed("client-1"));
-        assert_eq!(hub.pending_count("client-1"), MAX_PENDING_PER_CLIENT, "nothing evicted");
+        assert_eq!(hub.pending_count("client-1"), MAX_PENDING_PER_CLIENT + 1, "nothing evicted, x kept");
         assert!(!hub.send_to_client("client-1", state("y", "playbook.completed")).await.unwrap());
+        assert_eq!(hub.pending_count("client-1"), MAX_PENDING_PER_CLIENT + 1, "bounded: one past the cap");
     }
 
     /// The held (and channel-leftover) messages of an overflowed connection are delivered,
@@ -884,7 +1005,7 @@ mod tests {
         reg.rx.close();
         hub.unregister_connection("client-1", reg.generation).await;
         assert!(!hub.is_connected("client-1").await);
-        assert_eq!(hub.carry_count("client-1"), MAX_PENDING_PER_CLIENT + 1, "channel leftover + held");
+        assert_eq!(hub.carry_count("client-1"), MAX_PENDING_PER_CLIENT + 2, "channel leftover + held + x");
 
         let reg = hub.register_sse(Some("client-1".into()), "session".into(), SSE_CHANNEL_CAPACITY).await;
         assert_eq!(reg.client_id, "client-1");
@@ -897,6 +1018,7 @@ mod tests {
 
         let mut want = vec!["init".to_string(), "left".to_string()];
         want.extend((0..MAX_PENDING_PER_CLIENT).map(|i| i.to_string()));
+        want.push("x".into());
         want.push("new".into());
         assert_eq!(queued(&reg.rx), want);
         assert!(hub.send_to_client("client-1", state("z", "playbook.completed")).await.unwrap());
@@ -1062,6 +1184,79 @@ mod tests {
         book.carry.get_mut("c11").unwrap().at = Instant::now() - CARRY_TTL - Duration::from_secs(1);
         book.put_carry("fresh", "s", VecDeque::from([state("1", "playbook.completed")]));
         assert!(!book.carry.contains_key("c11"), "expired entries are pruned on insert");
+    }
+
+    /// The overflowing message is carried over, after everything before it, when the same
+    /// session takes over the client_id while the overflowed connection is still live.
+    #[tokio::test]
+    async fn the_overflowing_message_survives_a_takeover() {
+        let hub = ConnectionHub::new();
+        let _old = connect(&hub, 1).await;
+        fill_with(&hub, state("left", "playbook.failed"), MAX_PENDING_PER_CLIENT).await;
+        assert!(!hub.send_to_client("client-1", result("x")).await.unwrap(), "reported not delivered");
+
+        let new = hub.register_sse(Some("client-1".into()), "session".into(), SSE_CHANNEL_CAPACITY).await;
+        assert_eq!(new.client_id, "client-1");
+        assert!(hub.send_init("client-1", new.generation, init()).await);
+        let mut want = vec!["init".to_string(), "left".to_string()];
+        want.extend((0..MAX_PENDING_PER_CLIENT).map(|i| i.to_string()));
+        want.push("x".into());
+        assert_eq!(queued(&new.rx), want);
+    }
+
+    /// Before init, droppable messages never push a connection over its hold cap: an
+    /// undroppable message arriving at the cap drops the held droppable ones instead.
+    #[tokio::test]
+    async fn droppable_messages_before_init_do_not_overflow() {
+        let hub = ConnectionHub::new();
+        let reg = hub.register_sse(None, "session".into(), SSE_CHANNEL_CAPACITY).await;
+        let id = reg.client_id.clone();
+        for i in 0..MAX_PENDING_PER_CLIENT {
+            assert!(hub.send_to_client(&id, state(&format!("p{i}"), "step.exit")).await.unwrap());
+        }
+        assert!(!hub.send_to_client(&id, state("extra", "step.exit")).await.unwrap(), "droppable at the cap");
+        assert!(hub.send_to_client(&id, state("t", "playbook.completed")).await.unwrap());
+        assert!(!hub.is_overflowed(&id));
+        assert!(hub.send_init(&id, reg.generation, init()).await);
+        assert_eq!(queued(&reg.rx), ["init", "t"]);
+    }
+
+    /// A pending request's message reaches the client_id only on a connection of the session
+    /// that made the request; an empty recorded session (legacy record) skips the check.
+    #[tokio::test]
+    async fn delivery_for_a_session_skips_another_sessions_connection() {
+        let hub = ConnectionHub::new();
+        let reg = connect_as(&hub, "client-1", "thief", SSE_CHANNEL_CAPACITY).await;
+        assert!(!hub.send_to_client_for_session("client-1", "victim", result("e1")).await, "treated as absent");
+        assert!(reg.rx.try_recv().is_err(), "nothing reaches the other session");
+        assert!(hub.send_to_client_for_session("client-1", "thief", result("e2")).await);
+        assert!(hub.send_to_client_for_session("client-1", "", result("e3")).await, "legacy record");
+        assert_eq!(queued(&reg.rx), ["e2", "e3"]);
+        assert!(!hub.send_to_client_for_session("nobody", "thief", result("e4")).await);
+    }
+
+    /// `/events` connections are limited per session and per pod; dropping a slot frees it.
+    #[test]
+    fn sse_slots_are_limited_per_session_and_pod() {
+        let hub = ConnectionHub::with_sse_limits(2, 3);
+        let a1 = hub.acquire_sse_slot("a").unwrap();
+        let a2 = hub.acquire_sse_slot("a").unwrap();
+        assert_eq!(hub.acquire_sse_slot("a").err(), Some(SseLimit::Session));
+        let b1 = hub.acquire_sse_slot("b").unwrap();
+        assert_eq!(hub.acquire_sse_slot("c").err(), Some(SseLimit::Pod));
+        assert_eq!(hub.sse_slot_counts("a"), (2, 3));
+        drop(a1);
+        assert_eq!(hub.sse_slot_counts("a"), (1, 2));
+        let a3 = hub.acquire_sse_slot("a").unwrap();
+        drop((a2, a3, b1));
+        assert_eq!(hub.sse_slot_counts("a"), (0, 0));
+        assert!(hub.slots.lock().per_session.is_empty(), "no entries left behind");
+
+        let hub = ConnectionHub::new();
+        let slots: Vec<_> = (0..MAX_SSE_CONNECTIONS_PER_SESSION).map(|_| hub.acquire_sse_slot("s").unwrap()).collect();
+        assert_eq!(hub.acquire_sse_slot("s").err(), Some(SseLimit::Session));
+        assert!(hub.acquire_sse_slot("t").is_ok());
+        drop(slots);
     }
 
     /// A ping to a full channel is skipped, not queued.
