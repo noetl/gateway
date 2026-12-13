@@ -18,7 +18,7 @@
 //! | 400 | the id is not a positive decimal `i64` |
 //! | 401 | missing or invalid session |
 //! | 404 | not owned, or unknown — indistinguishable on purpose |
-//! | 503 | ownership cannot be verified (no owner store, or it failed) |
+//! | 503 | the session cannot be verified (session backend failed), or ownership cannot be verified (no owner store, or it failed) |
 //! | 429 | over [`MAX_STREAMS_PER_SESSION`] or [`MAX_STREAMS_PER_POD`] |
 //!
 //! **Frames** (`event: playbook/state`, `id: <event_id>` when known): a JSON-RPC notification
@@ -39,7 +39,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -82,6 +82,9 @@ pub const MAX_STREAM_LIFETIME: Duration = Duration::from_secs(30 * 60);
 pub const RECENT_BYTES_BUDGET: usize = 32 * 1024 * 1024;
 /// Largest `event_id`, `step_name`, `status` and `at` string forwarded (char-boundary cut).
 pub const MAX_FIELD_BYTES: usize = 256;
+/// Total serialized bytes queued across all subscriber channels on this pod; past this,
+/// non-terminal frames are dropped for the subscriber (a terminal detaches it).
+pub const QUEUED_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 /// Event ids remembered per stream for de-duplication.
 const SEEN_IDS: usize = 128;
 
@@ -334,15 +337,88 @@ pub enum Overloaded {
 }
 
 /// The per-pod registry of execution subscribers and the recent-frame cache.
-#[derive(Default)]
 pub struct ExecutionStreams {
     inner: Mutex<Inner>,
+    /// Bytes currently sitting in subscriber channels (see [`QUEUED_BYTES_BUDGET`]).
+    queued: Arc<AtomicUsize>,
+    queued_budget: usize,
+}
+
+impl Default for ExecutionStreams {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::default(),
+            queued: Arc::default(),
+            queued_budget: QUEUED_BYTES_BUDGET,
+        }
+    }
+}
+
+/// The receiving end of one subscriber's channel. Keeps the pod-wide queued-bytes count in
+/// step: dequeued frames are subtracted, and frames still queued when it is drained (expiry)
+/// or dropped are subtracted and freed.
+pub struct FrameRx {
+    rx: Arc<Mutex<mpsc::Receiver<Arc<Frame>>>>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl FrameRx {
+    fn lock(&self) -> MutexGuard<'_, mpsc::Receiver<Arc<Frame>>> {
+        self.rx.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn dequeued(&self, frame: &Frame) {
+        self.queued.fetch_sub(frame.data.len(), Ordering::SeqCst);
+    }
+
+    /// The next frame; `None` once the channel is closed and empty.
+    pub async fn recv(&mut self) -> Option<Arc<Frame>> {
+        let frame = std::future::poll_fn(|cx| self.lock().poll_recv(cx)).await;
+        if let Some(f) = &frame {
+            self.dequeued(f);
+        }
+        frame
+    }
+
+    pub fn try_recv(&mut self) -> Result<Arc<Frame>, mpsc::error::TryRecvError> {
+        let frame = self.lock().try_recv();
+        if let Ok(f) = &frame {
+            self.dequeued(f);
+        }
+        frame
+    }
+
+    /// A second handle on the same channel, for [`Self::drain`] from the expiry timer.
+    fn handle(&self) -> Self {
+        Self {
+            rx: self.rx.clone(),
+            queued: self.queued.clone(),
+        }
+    }
+
+    /// Close the channel and free every queued frame.
+    fn drain(&self) {
+        let mut rx = self.lock();
+        rx.close();
+        while let Ok(f) = rx.try_recv() {
+            self.dequeued(&f);
+        }
+    }
+}
+
+impl Drop for FrameRx {
+    fn drop(&mut self) {
+        // Only the last handle frees the queue; the expiry timer's handle drains explicitly.
+        if Arc::strong_count(&self.rx) == 1 {
+            self.drain();
+        }
+    }
 }
 
 /// A live subscription: the cached snapshot to send first, then the live channel.
 pub struct Subscription {
     pub snapshot: Vec<Arc<Frame>>,
-    pub rx: mpsc::Receiver<Arc<Frame>>,
+    pub rx: FrameRx,
     pub guard: SubscriberGuard,
     /// Set when the lifetime timer detached this subscriber.
     pub expired: Arc<AtomicBool>,
@@ -404,7 +480,10 @@ impl ExecutionStreams {
         drop(inner);
         Ok(Subscription {
             snapshot,
-            rx,
+            rx: FrameRx {
+                rx: Arc::new(Mutex::new(rx)),
+                queued: self.queued.clone(),
+            },
             guard: SubscriberGuard {
                 streams: self.clone(),
                 execution_id: execution_id.to_string(),
@@ -417,16 +496,19 @@ impl ExecutionStreams {
 
     /// Enforce the lifetime cap independently of whether the body is polled: after
     /// `lifetime` the subscriber is detached (its channel closes) and its limit slot is
-    /// released. Call right after [`Self::subscribe`], before any frame is sent.
+    /// released, and its queued frames are freed. Call right after [`Self::subscribe`],
+    /// before any frame is sent.
     pub fn arm_expiry(self: &Arc<Self>, subscription: &mut Subscription, lifetime: Duration) {
         let streams = self.clone();
         let execution_id = subscription.guard.execution_id.clone();
         let id = subscription.guard.id;
         let expired = subscription.expired.clone();
+        let rx = subscription.rx.handle();
         let task = tokio::spawn(async move {
             tokio::time::sleep(lifetime).await;
             expired.store(true, Ordering::SeqCst);
             streams.release(&execution_id, id);
+            rx.drain();
         });
         subscription.guard.timer = Some(task.abort_handle());
     }
@@ -487,13 +569,29 @@ impl ExecutionStreams {
         let Some(subs) = inner.subscribers.get_mut(&frame.execution_id) else {
             return;
         };
-        subs.retain(|s| match s.tx.try_send(frame.clone()) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                tracing::debug!(execution_id = %frame.execution_id, terminal = frame.terminal, "execution stream full");
-                !frame.terminal
+        let len = frame.data.len();
+        let queued = &self.queued;
+        let budget = self.queued_budget;
+        subs.retain(|s| {
+            if queued.load(Ordering::SeqCst) + len > budget {
+                tracing::debug!(execution_id = %frame.execution_id, terminal = frame.terminal, "queued-bytes budget exhausted");
+                return !frame.terminal;
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            // Counted before sending so a fast receiver cannot subtract it first.
+            queued.fetch_add(len, Ordering::SeqCst);
+            match s.tx.try_send(frame.clone()) {
+                Ok(()) => true,
+                Err(e) => {
+                    queued.fetch_sub(len, Ordering::SeqCst);
+                    match e {
+                        mpsc::error::TrySendError::Full(_) => {
+                            tracing::debug!(execution_id = %frame.execution_id, terminal = frame.terminal, "execution stream full");
+                            !frame.terminal
+                        }
+                        mpsc::error::TrySendError::Closed(_) => false,
+                    }
+                }
+            }
         });
         if subs.is_empty() {
             inner.subscribers.remove(&frame.execution_id);
@@ -525,6 +623,11 @@ impl ExecutionStreams {
     /// Serialized bytes held by the recent-frame cache.
     pub fn cached_bytes(&self) -> usize {
         self.lock().recent_bytes
+    }
+
+    /// Serialized bytes currently queued in subscriber channels.
+    pub fn queued_bytes(&self) -> usize {
+        self.queued.load(Ordering::SeqCst)
     }
 
     /// Streams counted against the limits (equals live streams once all guards drop).
@@ -1069,6 +1172,58 @@ mod tests {
         assert!(Arc::ptr_eq(&fa, &fb));
         let cached = streams.subscribe("3", "s3").unwrap().snapshot;
         assert!(Arc::ptr_eq(&fa.data, &cached[0].data));
+    }
+
+    fn step(execution_id: u64, event_id: usize) -> Frame {
+        build_frame(&json!({"event_type": "step.exit", "execution_id": execution_id, "event_id": event_id})).unwrap()
+    }
+
+    #[test]
+    fn queued_bytes_are_counted_and_released() {
+        let streams = Arc::new(ExecutionStreams::new());
+        let mut sub = streams.subscribe("5", "s").unwrap();
+        streams.publish(step(5, 1));
+        streams.publish(step(5, 2));
+        let one = sub.rx.try_recv().unwrap();
+        assert_eq!(streams.queued_bytes(), step(5, 2).data.len());
+        drop(sub);
+        assert_eq!(streams.queued_bytes(), 0, "dropping the receiver frees queued frames");
+        drop(one);
+    }
+
+    #[test]
+    fn over_the_pod_budget_progress_is_dropped_and_a_terminal_detaches() {
+        let len = step(6, 1).data.len();
+        let streams = Arc::new(ExecutionStreams {
+            queued_budget: 2 * len,
+            ..ExecutionStreams::default()
+        });
+        let mut sub = streams.subscribe("6", "s").unwrap();
+        for i in 1..=5 {
+            streams.publish(step(6, i));
+        }
+        assert_eq!(streams.queued_bytes(), 2 * len);
+        assert_eq!(streams.subscriber_count(), 1, "progress over budget keeps the subscriber");
+        streams.publish(build_frame(&json!({"event_type": "playbook.completed", "execution_id": 6})).unwrap());
+        assert_eq!(streams.subscriber_count(), 0, "a terminal over budget detaches");
+        let mut n = 0;
+        while sub.rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 2);
+        assert_eq!(streams.queued_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn expiry_frees_queued_frames_without_the_body_being_polled() {
+        let streams = Arc::new(ExecutionStreams::new());
+        let mut sub = streams.subscribe("7", "s").unwrap();
+        streams.publish(step(7, 1));
+        assert!(streams.queued_bytes() > 0);
+        streams.arm_expiry(&mut sub, Duration::from_millis(10));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(streams.queued_bytes(), 0);
+        assert!(sub.rx.recv().await.is_none());
     }
 
     #[tokio::test]

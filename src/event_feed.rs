@@ -49,15 +49,16 @@
 //! the reader remembers the last `id:` it saw and resumes from it, so the gap is
 //! replayed rather than lost.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::connection_hub::ConnectionHub;
+use crate::connection_hub::{ConnectionHub, JsonRpcMessage};
 use crate::execution_stream::ExecutionStreams;
 use crate::request_store::RequestStore;
 
@@ -147,19 +148,104 @@ pub async fn start_ehdb_feed_listener(
     Ok(())
 }
 
-/// Payloads queued for the legacy `/events` route; past this, they are dropped (logged).
+/// Messages queued for the legacy `/events` route; past this, non-terminal ones are dropped.
 pub const LEGACY_QUEUE_CAPACITY: usize = 256;
+/// How long a terminal message may wait for room in the legacy queue.
+const TERMINAL_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// At most one "dropped" warning per this interval.
+const DROP_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The legacy `/events` hand-off: compact `(execution_id, message)` pairs, built before
+/// queueing so the queue never holds full payloads (with `result`).
+pub struct LegacyQueue {
+    tx: mpsc::Sender<(String, JsonRpcMessage)>,
+    hub: Arc<ConnectionHub>,
+    dropped: AtomicU64,
+    last_warn: Mutex<Option<Instant>>,
+}
+
+impl LegacyQueue {
+    fn new(tx: mpsc::Sender<(String, JsonRpcMessage)>, hub: Arc<ConnectionHub>) -> Self {
+        Self {
+            tx,
+            hub,
+            dropped: AtomicU64::new(0),
+            last_warn: Mutex::new(None),
+        }
+    }
+
+    /// Queue the client message for `payload`, if it has one and this pod has `/events`
+    /// clients. Terminal events wait (bounded) for room; others are dropped when full.
+    async fn enqueue(&self, payload: &Value) {
+        if self.hub.connection_count().await == 0 {
+            return;
+        }
+        // `None` for the subject-derived id: the EHDB feed carries no subject tail, and the
+        // payload's `execution_id` is the reliable source anyway.
+        let Some(message) = crate::playbook_state::build_state_message(None, payload) else {
+            return;
+        };
+        let Some(execution_id) = message
+            .params
+            .as_ref()
+            .and_then(|params| params.get("execution_id"))
+            .and_then(|value| value.as_str())
+            .map(ToString::to_string)
+        else {
+            return;
+        };
+        let item = (execution_id, message);
+        let delivered = if is_terminal(payload) {
+            matches!(
+                tokio::time::timeout(TERMINAL_SEND_TIMEOUT, self.tx.send(item)).await,
+                Ok(Ok(()))
+            )
+        } else {
+            !matches!(self.tx.try_send(item), Err(mpsc::error::TrySendError::Full(_)))
+        };
+        if !delivered {
+            self.note_drop();
+        }
+    }
+
+    /// Count a drop; warn at most once per [`DROP_WARN_INTERVAL`] with the count since.
+    fn note_drop(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        let mut last = self.last_warn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.is_none_or(|t| now.duration_since(t) >= DROP_WARN_INTERVAL) {
+            *last = Some(now);
+            let n = self.dropped.swap(0, Ordering::Relaxed);
+            tracing::warn!(dropped = n, "legacy /events delivery queue full; dropped lifecycle events");
+        }
+    }
+}
+
+/// `playbook.completed` / `playbook.failed` (either spelling).
+fn is_terminal(payload: &Value) -> bool {
+    payload
+        .get("event_type")
+        .or_else(|| payload.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| {
+            matches!(
+                t,
+                "playbook.completed" | "playbook_completed" | "playbook.failed" | "playbook_failed"
+            )
+        })
+}
 
 /// Start the task that performs legacy request-store delivery, so its KV scan never blocks
 /// the feed loop or [`ExecutionStreams::publish`].
-fn spawn_legacy_delivery(request_store: Arc<RequestStore>, connection_hub: Arc<ConnectionHub>) -> mpsc::Sender<Value> {
-    let (tx, mut rx) = mpsc::channel::<Value>(LEGACY_QUEUE_CAPACITY);
+fn spawn_legacy_delivery(request_store: Arc<RequestStore>, connection_hub: Arc<ConnectionHub>) -> LegacyQueue {
+    let (tx, mut rx) = mpsc::channel::<(String, JsonRpcMessage)>(LEGACY_QUEUE_CAPACITY);
+    let hub = connection_hub.clone();
     tokio::spawn(async move {
-        while let Some(payload) = rx.recv().await {
-            deliver_legacy(&payload, &request_store, &connection_hub).await;
+        while let Some((execution_id, message)) = rx.recv().await {
+            deliver_legacy(&execution_id, message, &request_store, &hub).await;
         }
     });
-    tx
+    LegacyQueue::new(tx, connection_hub)
 }
 
 /// One connection's lifetime: request the feed from `cursor`, then forward
@@ -169,7 +255,7 @@ async fn run_feed_connection(
     addr: &str,
     cursor: &mut u64,
     execution_streams: &ExecutionStreams,
-    legacy: &mpsc::Sender<Value>,
+    legacy: &LegacyQueue,
 ) -> anyhow::Result<()> {
     let mut sock = TcpStream::connect(addr).await?;
     sock.set_nodelay(true)?;
@@ -216,7 +302,7 @@ async fn run_feed_connection(
                 *cursor = id;
             }
             if let Some(payload) = payload_from_record(&parsed.data) {
-                forward(payload, execution_streams, legacy);
+                forward(payload, execution_streams, legacy).await;
             }
         }
         frame.clear();
@@ -229,43 +315,28 @@ async fn run_feed_connection(
 /// routing the NATS path performed, deliberately sharing `build_state_message`
 /// so both transports produce identical client messages.
 ///
-/// The legacy delivery is handed to a bounded queue drained by its own task, so it never
-/// blocks this loop; when the queue is full the payload is dropped for `/events` only.
-fn forward(payload: Value, execution_streams: &ExecutionStreams, legacy: &mpsc::Sender<Value>) {
+/// The legacy delivery is handed to a bounded queue drained by its own task, so the KV scan
+/// never blocks this loop; see [`LegacyQueue::enqueue`] for the drop policy.
+async fn forward(payload: Value, execution_streams: &ExecutionStreams, legacy: &LegacyQueue) {
     if let Some(frame) = crate::execution_stream::build_frame(&payload) {
         execution_streams.publish(frame);
     }
-    if let Err(mpsc::error::TrySendError::Full(_)) = legacy.try_send(payload) {
-        tracing::warn!("legacy /events delivery queue full; dropping one lifecycle event");
-    }
+    legacy.enqueue(&payload).await;
 }
 
-/// Deliver one payload to the `/events` clients waiting on its execution.
-async fn deliver_legacy(payload: &Value, request_store: &Arc<RequestStore>, connection_hub: &Arc<ConnectionHub>) {
-    // The legacy route below scans the whole request bucket per event. With no
-    // `/events` client connected to THIS pod there is nobody to deliver to, so
-    // skip the scan (this also keeps a pod's cursor-0 history replay from
-    // becoming a scan storm now that numeric ids are recognised).
+/// Deliver one prebuilt message to the `/events` clients waiting on its execution.
+async fn deliver_legacy(
+    execution_id: &str,
+    message: JsonRpcMessage,
+    request_store: &Arc<RequestStore>,
+    connection_hub: &Arc<ConnectionHub>,
+) {
+    // The request-bucket scan below is per event; with no `/events` client on THIS pod there
+    // is nobody to deliver to (this also keeps a cursor-0 replay from becoming a scan storm).
     if connection_hub.connection_count().await == 0 {
         return;
     }
-
-    // `None` for the subject-derived id: the EHDB feed carries no subject tail,
-    // and the payload's `execution_id` is the reliable source anyway — the NATS
-    // path already prefers it (see playbook_state::execution_id_from_subject).
-    let Some(message) = crate::playbook_state::build_state_message(None, payload) else {
-        return;
-    };
-    let Some(execution_id) = message
-        .params
-        .as_ref()
-        .and_then(|params| params.get("execution_id"))
-        .and_then(|value| value.as_str())
-        .map(ToString::to_string)
-    else {
-        return;
-    };
-    for (_, pending) in request_store.get_by_execution(&execution_id).await {
+    for (_, pending) in request_store.get_by_execution(execution_id).await {
         let _ = connection_hub.send_to_client(&pending.client_id, message.clone()).await;
     }
 }
@@ -381,42 +452,98 @@ mod tests {
         assert!(payload_from_record(r#"{"payload": 5}"#).is_none());
     }
 
-    /// Every payload feeds the per-execution streams first, then is queued for the legacy
-    /// route without waiting on it.
+    /// A legacy queue over a hub with one connected `/events` client (or none).
+    async fn legacy_queue(
+        capacity: usize,
+        connected: bool,
+    ) -> (LegacyQueue, mpsc::Receiver<(String, JsonRpcMessage)>) {
+        let hub = Arc::new(ConnectionHub::new());
+        if connected {
+            let (tx, rx) = mpsc::unbounded_channel();
+            std::mem::forget(rx);
+            hub.register_sse("c1".into(), "tok".into(), tx).await;
+        }
+        let (tx, rx) = mpsc::channel(capacity);
+        (LegacyQueue::new(tx, hub), rx)
+    }
+
+    /// Every payload feeds the per-execution streams first, then a compact message (no
+    /// `result`) is queued for the legacy route.
     #[tokio::test]
     async fn forward_feeds_execution_streams_before_the_legacy_route() {
         let streams = Arc::new(ExecutionStreams::new());
-        let (legacy, mut legacy_rx) = mpsc::channel(LEGACY_QUEUE_CAPACITY);
+        let (legacy, mut legacy_rx) = legacy_queue(LEGACY_QUEUE_CAPACITY, true).await;
         let mut sub = streams.subscribe("77", "tok").unwrap();
         let event = serde_json::json!({
             "event_type": "step.exit", "execution_id": 77, "event_id": 5,
-            "node_name": "fetch", "result": {"data": 1}, "context": {"k": "secret"},
+            "node_name": "fetch", "result": {"data": "big"}, "context": {"k": "secret"},
         });
-        forward(event.clone(), &streams, &legacy);
+        forward(event.clone(), &streams, &legacy).await;
         let frame = sub.rx.try_recv().expect("delivered to the execution stream");
         assert_eq!(frame.execution_id, "77");
-        assert_eq!(frame.value()["params"]["result"], serde_json::json!({"data": 1}));
-        assert_eq!(legacy_rx.try_recv().unwrap(), event, "queued for the legacy route");
+        assert_eq!(frame.value()["params"]["result"], serde_json::json!({"data": "big"}));
+        let (id, message) = legacy_rx.try_recv().expect("queued for the legacy route");
+        assert_eq!(id, "77");
+        let wire = serde_json::to_string(&message).unwrap();
+        assert!(wire.contains("playbook/state") || wire.contains("step.exit"), "{wire}");
+        assert!(!wire.contains("big") && !wire.contains("secret"), "compact, no result: {wire}");
 
         let done = serde_json::json!({"event_type": "playbook_completed", "execution_id": 77});
-        forward(done, &streams, &legacy);
+        forward(done, &streams, &legacy).await;
         assert!(streams.cached_terminal("77").is_some());
     }
 
-    /// A stalled legacy route (full queue) never blocks the execution streams.
-    #[test]
-    fn a_full_legacy_queue_drops_without_blocking_the_streams() {
+    /// With no `/events` client on this pod nothing is queued.
+    #[tokio::test]
+    async fn nothing_is_queued_without_legacy_clients() {
         let streams = Arc::new(ExecutionStreams::new());
-        let (legacy, _legacy_rx) = mpsc::channel(1);
+        let (legacy, mut legacy_rx) = legacy_queue(4, false).await;
+        forward(
+            serde_json::json!({"event_type": "step.exit", "execution_id": 79}),
+            &streams,
+            &legacy,
+        )
+        .await;
+        assert!(legacy_rx.try_recv().is_err());
+    }
+
+    /// A terminal event waits for room in a full legacy queue instead of being dropped.
+    #[tokio::test]
+    async fn a_terminal_event_waits_for_room_in_the_legacy_queue() {
+        let streams = Arc::new(ExecutionStreams::new());
+        let (legacy, mut legacy_rx) = legacy_queue(1, true).await;
+        let step = serde_json::json!({"event_type": "step.exit", "execution_id": 80});
+        forward(step, &streams, &legacy).await;
+        let drain = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let first = legacy_rx.recv().await;
+            let second = legacy_rx.recv().await;
+            (first, second)
+        });
+        let done = serde_json::json!({"event_type": "playbook.failed", "execution_id": 80});
+        forward(done, &streams, &legacy).await;
+        let (first, second) = drain.await.unwrap();
+        assert!(first.is_some());
+        let (_, message) = second.expect("terminal not dropped");
+        assert_eq!(message.params.unwrap()["event_type"], "playbook.failed");
+        assert_eq!(legacy.dropped.load(Ordering::Relaxed), 0);
+    }
+
+    /// A stalled legacy route (full queue) never blocks the execution streams.
+    #[tokio::test]
+    async fn a_full_legacy_queue_drops_without_blocking_the_streams() {
+        let streams = Arc::new(ExecutionStreams::new());
+        let (legacy, _legacy_rx) = legacy_queue(1, true).await;
         let mut sub = streams.subscribe("78", "tok").unwrap();
         for i in 0..5 {
             forward(
                 serde_json::json!({"event_type": "step.exit", "execution_id": 78, "event_id": i}),
                 &streams,
                 &legacy,
-            );
+            )
+            .await;
         }
-        assert_eq!(legacy.capacity(), 0);
+        assert_eq!(legacy.tx.capacity(), 0);
         let mut n = 0;
         while sub.rx.try_recv().is_ok() {
             n += 1;
