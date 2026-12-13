@@ -95,21 +95,28 @@ pub mod error_codes {
     pub const PERMISSION_DENIED: i32 = -32003;
 }
 
-/// Messages buffered per `/events` SSE client. Past this, droppable messages (progress,
-/// non-terminal `playbook/state`, `ping`) are dropped; others are held per connection (see
+/// Messages buffered per `/events` SSE client (the most a channel may have; larger requested
+/// capacities are clamped). Past this, droppable messages (progress, non-terminal
+/// `playbook/state`, `ping`) are dropped; others are held per connection (see
 /// [`MAX_PENDING_PER_CLIENT`]) and flushed as the client reads.
 pub const SSE_CHANNEL_CAPACITY: usize = 256;
-/// New undroppable messages (terminal `playbook/state`, `playbook/result`, responses) held per
-/// SSE connection while its channel is full (droppable messages held before init do not
-/// count: they are dropped first). Past this, the connection is told to end: the message that
-/// overflowed is held too (so the held list may exceed this by one), everything held is
-/// carried over to the client's reconnection, and the overflowing message is reported not
-/// delivered (a callback keeps its request).
+/// Undroppable messages (terminal `playbook/state`, `playbook/result`, responses) accepted per
+/// SSE connection beyond its channel's capacity: a message is reported delivered only while
+/// the connection's undelivered messages (queued in its channel plus held) number fewer than
+/// the channel capacity plus this. Past that the message is not delivered (a callback keeps
+/// its request) but kept (see [`MAX_KEPT_PER_CLIENT`]), and the connection is told to end so
+/// the client reconnects and gets everything carried over, unless the backlog is messages
+/// carried over from its previous connection that the client is still reading.
 pub const MAX_PENDING_PER_CLIENT: usize = 16;
-/// Most undelivered messages carried over per client_id between connections (a full channel,
-/// a full hold and the overflowing message); past this the oldest are dropped (only a client
-/// that never reads gets here).
-pub const MAX_CARRY_PER_CLIENT: usize = SSE_CHANNEL_CAPACITY + MAX_PENDING_PER_CLIENT + 1;
+/// Undroppable messages kept (held, reported not delivered) per SSE connection past the
+/// accepted ones, e.g. the result right after the terminal state that overflowed; past this
+/// they are not kept.
+pub const MAX_KEPT_PER_CLIENT: usize = 16;
+/// Most undelivered messages carried over per client_id between connections: a connection
+/// never has more undroppable messages undelivered (a full channel, [`MAX_PENDING_PER_CLIENT`]
+/// accepted beyond it and [`MAX_KEPT_PER_CLIENT`] kept), so the truncation to this only ever
+/// guards against a bug.
+pub const MAX_CARRY_PER_CLIENT: usize = SSE_CHANNEL_CAPACITY + MAX_PENDING_PER_CLIENT + MAX_KEPT_PER_CLIENT;
 /// Most concurrent `/events` connections per session token; past this `/events` answers 429.
 pub const MAX_SSE_CONNECTIONS_PER_SESSION: usize = 16;
 /// Most concurrent `/events` connections per pod; past this `/events` answers 429.
@@ -239,11 +246,15 @@ struct SseConn {
     session_token: String,
     sender: SseSender,
     rx: SseReceiver,
-    /// Undroppable messages waiting for room in the channel, in order.
+    /// Undroppable messages waiting for room in the channel, in order (before init, droppable
+    /// ones too).
     held: VecDeque<JsonRpcMessage>,
-    /// Hold limit: [`MAX_PENDING_PER_CLIENT`] plus whatever was carried over into `held`.
-    cap: usize,
-    /// The held limit was hit; sends report not delivered and the stream is ending.
+    /// Messages carried over into `held` at registration (they go out right after init).
+    carried: usize,
+    /// Messages put into the channel so far, init included.
+    sent: usize,
+    /// The undelivered limit was hit; the stream is ending, and later sends report not
+    /// delivered (undroppable ones are still kept while there is room).
     overflowed: bool,
     /// Until the init message is sent, everything is held so init goes out first.
     awaiting_init: bool,
@@ -426,6 +437,33 @@ enum Flush {
 }
 
 impl SseConn {
+    /// Messages in the channel not yet read by the client (init and droppable ones included).
+    fn queued(&self) -> usize {
+        self.sender.max_capacity() - self.sender.capacity()
+    }
+
+    /// Undroppable messages not yet delivered: queued in the channel (counted whatever they
+    /// are, so this never undercounts) plus held. What a disconnect would carry over is never
+    /// more than this.
+    fn undelivered(&self) -> usize {
+        self.queued() + self.held.iter().filter(|m| !is_droppable(m) && !is_init(m)).count()
+    }
+
+    /// The client has not read all the messages carried over from its previous connection.
+    fn reading_carry(&self) -> bool {
+        let read = self.sent.saturating_sub(self.queued());
+        self.carried > 0 && read <= self.carried
+    }
+
+    /// Put `message` into the channel, counting it (the error hands the message back, as
+    /// `mpsc::Sender::try_send` does).
+    #[allow(clippy::result_large_err)]
+    fn try_send(&mut self, message: JsonRpcMessage) -> Result<(), mpsc::error::TrySendError<JsonRpcMessage>> {
+        self.sender.try_send(message)?;
+        self.sent += 1;
+        Ok(())
+    }
+
     /// Move held messages into the channel while it has room, in order. Until init is sent
     /// everything stays held.
     fn flush(&mut self) -> Flush {
@@ -433,7 +471,7 @@ impl SseConn {
             return Flush::Backlog;
         }
         while let Some(message) = self.held.pop_front() {
-            match self.sender.try_send(message) {
+            match self.try_send(message) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(message)) => {
                     self.held.push_front(message);
@@ -518,56 +556,71 @@ impl ConnectionHub {
     }
 
     /// Send to a bounded SSE channel without waiting. Held messages go first, so order is
-    /// kept. Until init is sent every message is held, but droppable ones never count toward
-    /// the cap: they are dropped first. When there is no room, a droppable message is dropped
-    /// (`false`); any other is held (`true`) up to the connection's cap. Hitting the cap ends
-    /// the connection: the overflowing message is held too (one past the cap), everything held
-    /// is carried over to the reconnection, and `false` is reported, so a callback keeps its
-    /// request. Call with the connections lock held, so an unregister cannot race the hold.
+    /// kept. Until init is sent every message is held (droppable ones only up to
+    /// [`MAX_PENDING_PER_CLIENT`] past the carry-over, and an undroppable message arriving
+    /// there drops them). When there is no room in the channel, a droppable message is dropped
+    /// (`false`). An undroppable one is held: reported delivered (`true`) while the
+    /// connection's undelivered messages number fewer than its channel capacity plus
+    /// [`MAX_PENDING_PER_CLIENT`]; past that reported not delivered (`false`, a callback keeps
+    /// its request) but still kept, in order, while they number fewer than
+    /// [`MAX_CARRY_PER_CLIENT`], so a disconnect carries all of them over. Hitting the limit
+    /// ends the connection (the client reconnects and gets everything carried over), except
+    /// while the client is still reading what was carried over from its previous connection:
+    /// ending it then would only make it start over. Call with the connections lock held, so
+    /// an unregister cannot race the hold.
     fn send_sse(&self, client_id: &str, generation: u64, message: JsonRpcMessage) -> bool {
         let mut book = self.lock_sse();
         let Some(conn) = book.conns.get_mut(client_id).filter(|c| c.generation == generation) else {
             return false;
         };
-        if conn.overflowed {
+        let droppable = is_droppable(&message);
+        if conn.overflowed && droppable {
             return false;
         }
         let message = match conn.flush() {
             Flush::Closed => return false,
             Flush::Backlog => message,
-            Flush::Empty => match conn.sender.try_send(message) {
+            Flush::Empty if conn.overflowed => message,
+            Flush::Empty => match conn.try_send(message) {
                 Ok(()) => return true,
                 Err(mpsc::error::TrySendError::Closed(_)) => return false,
                 Err(mpsc::error::TrySendError::Full(message)) => message,
             },
         };
-        let droppable = is_droppable(&message);
-        if droppable && !conn.awaiting_init {
-            tracing::debug!(client_id = short(client_id), "SSE client channel full; dropped a droppable message");
-            return false;
-        }
-        if conn.held.len() >= conn.cap {
-            if droppable {
+        if droppable {
+            if !conn.awaiting_init || conn.held.len() >= conn.carried + MAX_PENDING_PER_CLIENT {
+                tracing::debug!(client_id = short(client_id), "SSE client channel full; dropped a droppable message");
                 return false;
             }
+            conn.held.push_back(message);
+            return true;
+        }
+        if conn.held.len() >= conn.carried + MAX_PENDING_PER_CLIENT {
             // Droppable messages held before init give way to an undroppable one.
             conn.held.retain(|m| !is_droppable(m));
         }
-        if conn.held.len() >= conn.cap {
-            // Never evict a held terminal state or result, nor lose this one: hold it too (one
-            // past the cap), end the connection so everything held is carried over to its
-            // reconnection, and report this message not delivered.
+        let undelivered = conn.undelivered();
+        let accept_limit = conn.sender.max_capacity() + MAX_PENDING_PER_CLIENT;
+        if !conn.overflowed && undelivered < accept_limit {
             conn.held.push_back(message);
+            return true;
+        }
+        if undelivered < MAX_CARRY_PER_CLIENT {
+            // Never evict a held terminal state or result, nor lose this one: keep it in order;
+            // it is delivered when the client catches up, or carried over.
+            conn.held.push_back(message);
+        } else {
+            tracing::warn!(client_id = short(client_id), "SSE client too far behind; an undroppable message was not kept");
+        }
+        if !conn.overflowed && !conn.reading_carry() {
             conn.overflowed = true;
             conn.close.send_replace(true);
             tracing::warn!(
                 client_id = short(client_id),
                 "SSE client too far behind; disconnecting it so it reconnects"
             );
-            return false;
         }
-        conn.held.push_back(message);
-        true
+        false
     }
 
     /// Register a new SSE connection with a channel of `capacity`, under `requested` client_id
@@ -582,6 +635,8 @@ impl ConnectionHub {
     /// to end, and what it has not delivered (still in its channel, then held) moves here
     /// first, in order.
     pub async fn register_sse(&self, requested: Option<String>, session_token: String, capacity: usize) -> SseRegistration {
+        // The undelivered bound (see `send_sse`) fits `MAX_CARRY_PER_CLIENT` only up to this.
+        let capacity = capacity.clamp(1, SSE_CHANNEL_CAPACITY);
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (close, closed) = watch::channel(false);
         let (sender, rx) = mpsc::channel(capacity);
@@ -612,7 +667,7 @@ impl ConnectionHub {
                 held.append(&mut old.take_undelivered());
             }
             truncate_oldest(&client_id, &mut held, MAX_CARRY_PER_CLIENT);
-            let cap = MAX_PENDING_PER_CLIENT + held.len();
+            let carried = held.len();
             book.conns.insert(
                 client_id.clone(),
                 SseConn {
@@ -621,7 +676,8 @@ impl ConnectionHub {
                     sender: sender.clone(),
                     rx: rx.clone(),
                     held,
-                    cap,
+                    carried,
+                    sent: 0,
                     overflowed: false,
                     awaiting_init: true,
                     close,
@@ -656,7 +712,7 @@ impl ConnectionHub {
             return false;
         };
         conn.awaiting_init = false;
-        let sent = match conn.sender.try_send(init) {
+        let sent = match conn.try_send(init) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(init)) => {
                 conn.held.push_front(init);
@@ -841,9 +897,14 @@ impl ConnectionHub {
                 ConnectionType::Sse(sender) => {
                     // Skip a connection whose init has not gone out (init must be first) or
                     // that has held messages; a full channel also skips: the client is
-                    // behind, not idle.
-                    let busy = self.lock_sse().conns.get(client_id).is_some_and(|c| c.awaiting_init || !c.held.is_empty());
-                    busy || !matches!(sender.try_send(message.clone()), Err(mpsc::error::TrySendError::Closed(_)))
+                    // behind, not idle. The ping is counted with the connection's sends.
+                    let mut book = self.lock_sse();
+                    let sent = match book.conns.get_mut(client_id).filter(|c| c.generation == conn.generation) {
+                        Some(c) if c.awaiting_init || !c.held.is_empty() => Ok(()),
+                        Some(c) => c.try_send(message.clone()),
+                        None => sender.try_send(message.clone()),
+                    };
+                    !matches!(sent, Err(mpsc::error::TrySendError::Closed(_)))
                 }
                 ConnectionType::WebSocket(sender) => sender.send(message.clone()).is_ok(),
             };
@@ -972,8 +1033,9 @@ mod tests {
     }
 
     /// Overflow signals the stream to end at once, reports the overflowing message (and any
-    /// later one) not delivered, evicts nothing already held, and holds the overflowing
-    /// message too (one past the cap).
+    /// later one) not delivered, evicts nothing already held, and keeps the overflowing
+    /// message and later undroppable ones (bounded, so all fit the carry-over); later
+    /// droppable ones are dropped.
     #[tokio::test]
     async fn overflow_ends_the_connection_and_keeps_held_messages() {
         let hub = ConnectionHub::new();
@@ -988,8 +1050,125 @@ mod tests {
             .unwrap();
         assert!(hub.is_overflowed("client-1"));
         assert_eq!(hub.pending_count("client-1"), MAX_PENDING_PER_CLIENT + 1, "nothing evicted, x kept");
-        assert!(!hub.send_to_client("client-1", state("y", "playbook.completed")).await.unwrap());
-        assert_eq!(hub.pending_count("client-1"), MAX_PENDING_PER_CLIENT + 1, "bounded: one past the cap");
+        assert!(!hub.send_to_client("client-1", result("y")).await.unwrap());
+        assert_eq!(hub.pending_count("client-1"), MAX_PENDING_PER_CLIENT + 2, "y kept too");
+        assert!(!hub.send_to_client("client-1", state("p", "step.exit")).await.unwrap());
+        assert_eq!(hub.pending_count("client-1"), MAX_PENDING_PER_CLIENT + 2, "droppable not kept");
+        for i in 0..MAX_CARRY_PER_CLIENT {
+            assert!(!hub.send_to_client("client-1", result(&format!("k{i}"))).await.unwrap());
+        }
+        // The channel's one message counts too: channel + held never pass the carry-over cap.
+        assert_eq!(hub.pending_count("client-1"), MAX_CARRY_PER_CLIENT - 1, "bounded");
+        reg.rx.close();
+        hub.unregister_connection("client-1", reg.generation).await;
+        assert_eq!(hub.carry_count("client-1"), MAX_CARRY_PER_CLIENT - 1, "everything kept is carried over");
+    }
+
+    /// A playbook/result right after the message that overflowed (e.g. the callback's
+    /// synthetic terminal state) is kept and survives the reconnect, in order.
+    #[tokio::test]
+    async fn a_result_after_the_overflowing_state_survives_reconnect() {
+        let hub = ConnectionHub::new();
+        let reg = connect(&hub, 1).await;
+        fill(&hub, MAX_PENDING_PER_CLIENT).await;
+        assert!(!hub.send_to_client("client-1", state("e", "playbook.completed")).await.unwrap());
+        assert!(!hub.send_to_client("client-1", result("e")).await.unwrap());
+        reg.rx.close();
+        hub.unregister_connection("client-1", reg.generation).await;
+
+        let back = connect(&hub, SSE_CHANNEL_CAPACITY).await;
+        let mut want: Vec<String> = (0..MAX_PENDING_PER_CLIENT).map(|i| i.to_string()).collect();
+        want.extend(["e".to_string(), "e".to_string()]);
+        let got: Vec<_> = std::iter::from_fn(|| back.rx.try_recv().ok()).collect();
+        assert_eq!(got.last().unwrap().method.as_deref(), Some("playbook/result"));
+        let ids: Vec<_> = got
+            .iter()
+            .map(|m| execution_id(m).or_else(|| m.params.as_ref()?.get("executionId")?.as_str().map(str::to_string)).unwrap())
+            .collect();
+        assert_eq!(ids, want);
+    }
+
+    /// Read everything from `reg` (flushing held messages in as it goes) until `n` messages
+    /// arrived; returns their execution ids.
+    async fn read_n(hub: &ConnectionHub, reg: &SseRegistration, n: usize) -> Vec<String> {
+        let mut got = Vec::new();
+        while got.len() < n {
+            let m = tokio::time::timeout(Duration::from_secs(1), reg.rx.recv()).await.unwrap().unwrap();
+            got.push(execution_id(&m).or_else(|| m.params.as_ref()?.get("executionId")?.as_str().map(str::to_string)).unwrap());
+            hub.flush_pending(&reg.client_id, reg.generation);
+        }
+        got
+    }
+
+    /// Send `prefix0`, `prefix1`, ... until `n` were sent; returns how many were reported
+    /// delivered.
+    async fn send_n(hub: &ConnectionHub, prefix: &str, n: usize) -> usize {
+        let mut delivered = 0;
+        for i in 0..n {
+            if hub.send_to_client("client-1", state(&format!("{prefix}{i}"), "playbook.completed")).await.unwrap() {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    /// A reconnect with a large carry-over does not enlarge what later connections accept:
+    /// once the carry-over has been read, channel + held messages are bounded as on any
+    /// connection, so a second disconnect carries over everything accepted (and kept) and
+    /// drops nothing.
+    #[tokio::test]
+    async fn a_large_carry_over_does_not_raise_the_bound() {
+        let hub = ConnectionHub::new();
+        let reg = connect(&hub, SSE_CHANNEL_CAPACITY).await;
+        let accepted = send_n(&hub, "a", MAX_CARRY_PER_CLIENT + 10).await;
+        assert_eq!(accepted, SSE_CHANNEL_CAPACITY + MAX_PENDING_PER_CLIENT);
+        reg.rx.close();
+        hub.unregister_connection("client-1", reg.generation).await;
+        assert_eq!(hub.carry_count("client-1"), MAX_CARRY_PER_CLIENT, "accepted and kept");
+
+        let mut reg = connect(&hub, SSE_CHANNEL_CAPACITY).await;
+        // Behind a full carry-over there is no room, but the connection does not end: the
+        // client is reading what was carried over.
+        assert!(!hub.send_to_client("client-1", state("late", "playbook.completed")).await.unwrap());
+        assert!(!*reg.closed.borrow() && !hub.is_overflowed("client-1"));
+        let want: Vec<String> = (0..MAX_CARRY_PER_CLIENT).map(|i| format!("a{i}")).collect();
+        assert_eq!(read_n(&hub, &reg, MAX_CARRY_PER_CLIENT).await, want);
+        assert!(reg.rx.try_recv().is_err(), "the unkept message is not delivered");
+
+        // Carry-over read: the bound is the ordinary one again.
+        let accepted = send_n(&hub, "b", 2 * MAX_CARRY_PER_CLIENT).await;
+        assert_eq!(accepted, SSE_CHANNEL_CAPACITY + MAX_PENDING_PER_CLIENT, "no more accepted than can be carried");
+        reg.closed.wait_for(|c| *c).await.unwrap();
+        reg.rx.close();
+        hub.unregister_connection("client-1", reg.generation).await;
+        assert_eq!(hub.carry_count("client-1"), MAX_CARRY_PER_CLIENT);
+
+        let reg = connect(&hub, SSE_CHANNEL_CAPACITY).await;
+        let want: Vec<String> = (0..MAX_CARRY_PER_CLIENT).map(|i| format!("b{i}")).collect();
+        assert_eq!(read_n(&hub, &reg, MAX_CARRY_PER_CLIENT).await, want, "nothing lost, in order");
+    }
+
+    /// A message arriving while the client still reads a carry-over past the bound is kept
+    /// (reported not delivered) without ending the connection, and delivered after the
+    /// carry-over.
+    #[tokio::test]
+    async fn a_message_behind_a_carry_over_is_kept_without_ending_the_connection() {
+        let hub = ConnectionHub::new();
+        let reg = connect(&hub, 1).await;
+        fill_with(&hub, state("left", "playbook.failed"), MAX_PENDING_PER_CLIENT).await;
+        assert!(!hub.send_to_client("client-1", state("x", "playbook.completed")).await.unwrap());
+        reg.rx.close();
+        hub.unregister_connection("client-1", reg.generation).await;
+
+        let reg = connect(&hub, 1).await;
+        assert!(!hub.send_to_client("client-1", result("n")).await.unwrap(), "no room yet");
+        assert!(!*reg.closed.borrow() && !hub.is_overflowed("client-1"), "the connection stays");
+        let mut want = vec!["left".to_string()];
+        want.extend((0..MAX_PENDING_PER_CLIENT).map(|i| i.to_string()));
+        want.extend(["x".to_string(), "n".to_string()]);
+        assert_eq!(read_n(&hub, &reg, want.len()).await, want);
+        assert!(hub.send_to_client("client-1", result("m")).await.unwrap());
+        assert_eq!(queued(&reg.rx), ["m"]);
     }
 
     /// The held (and channel-leftover) messages of an overflowed connection are delivered,

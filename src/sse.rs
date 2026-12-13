@@ -147,6 +147,9 @@ pub async fn sse_handler(
         .await;
     let client_id = registration.client_id.clone();
     let generation = registration.generation;
+    // From here on the connection is unregistered if this handler is dropped (the client went
+    // away) before its stream takes over, so its messages are carried over, not held forever.
+    let guard = ConnectionGuard::new(state.connection_hub.clone(), &registration, slot);
 
     // Pending requests of this session for reconnection recovery (another session's requests
     // under the same client_id are not shown). The request store is always EHDB-backed now,
@@ -201,12 +204,7 @@ pub async fn sse_handler(
         caller
     );
 
-    let stream = EventsStream::new(
-        state.connection_hub.clone(),
-        registration,
-        Duration::from_secs(state.heartbeat_interval_secs),
-        slot,
-    );
+    let stream = EventsStream::with_guard(guard, registration, Duration::from_secs(state.heartbeat_interval_secs));
 
     Sse::new(stream)
         .keep_alive(
@@ -245,80 +243,33 @@ fn to_event(message: &JsonRpcMessage) -> Event {
     Event::default().event(event_type).data(data)
 }
 
-/// The `/events` body: messages from the connection's channel plus a heartbeat (both flush
-/// held messages in as room frees up). It ends as soon as the hub signals this connection to
-/// close (held-message overflow, or a newer connection with the same client_id), so the
-/// client reconnects. On drop it closes its channel and unregisters exactly its own
-/// connection generation; the hub (which shares the receiver) carries over whatever was still
-/// queued, so nothing undroppable is lost. When a newer connection takes over, the hub drains
-/// this channel at that moment, so nothing is delivered twice.
-struct EventsStream {
+/// Owns one registered `/events` connection generation (and its slot) until the end: on drop
+/// it closes the connection's channel and unregisters exactly that generation; the hub (which
+/// shares the receiver) carries over whatever was still queued or held, so nothing
+/// undroppable is lost. The slot is released once the unregister has run. Created right after
+/// registration, so a handler dropped before its stream exists cleans up too; the stream then
+/// takes it over.
+struct ConnectionGuard {
     hub: Arc<ConnectionHub>,
     client_id: String,
     generation: u64,
     rx: SseReceiver,
-    heartbeat: tokio::time::Interval,
-    closed: Pin<Box<dyn Future<Output = ()> + Send>>,
-    ended: bool,
-    /// This connection's count against the `/events` limits; released once the drop's
-    /// unregister has run.
     slot: Option<SseSlot>,
 }
 
-impl EventsStream {
-    fn new(hub: Arc<ConnectionHub>, registration: SseRegistration, heartbeat: Duration, slot: SseSlot) -> Self {
-        let mut signal = registration.closed;
+impl ConnectionGuard {
+    fn new(hub: Arc<ConnectionHub>, registration: &SseRegistration, slot: SseSlot) -> Self {
         Self {
             hub,
-            client_id: registration.client_id,
+            client_id: registration.client_id.clone(),
             generation: registration.generation,
-            rx: registration.rx,
-            heartbeat: tokio::time::interval(heartbeat),
-            // Ends on `true`, or when the hub drops the sender (connection replaced/removed).
-            closed: Box::pin(async move {
-                let _ = signal.wait_for(|closed| *closed).await;
-            }),
-            ended: false,
+            rx: registration.rx.clone(),
             slot: Some(slot),
         }
     }
 }
 
-impl Stream for EventsStream {
-    type Item = Result<Event, Infallible>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        if this.ended {
-            return Poll::Ready(None);
-        }
-        if this.closed.as_mut().poll(cx).is_ready() {
-            this.ended = true;
-            return Poll::Ready(None);
-        }
-        match this.rx.poll_recv(cx) {
-            Poll::Ready(Some(message)) => {
-                // The read freed a slot: move held messages in.
-                this.hub.flush_pending(&this.client_id, this.generation);
-                return Poll::Ready(Some(Ok(to_event(&message))));
-            }
-            Poll::Ready(None) => {
-                this.ended = true;
-                return Poll::Ready(None);
-            }
-            Poll::Pending => {}
-        }
-        if this.heartbeat.poll_tick(cx).is_ready() {
-            // Also flushes messages held after the client had already drained the channel.
-            this.hub.flush_pending(&this.client_id, this.generation);
-            let ping = JsonRpcMessage::notification("ping", serde_json::json!({}));
-            return Poll::Ready(Some(Ok(to_event(&ping))));
-        }
-        Poll::Pending
-    }
-}
-
-impl Drop for EventsStream {
+impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         // New sends now fail (a callback keeps its request); what is queued stays for the hub.
         self.rx.close();
@@ -335,6 +286,76 @@ impl Drop for EventsStream {
                 generation
             );
         });
+    }
+}
+
+/// The `/events` body: messages from the connection's channel plus a heartbeat (both flush
+/// held messages in as room frees up). It ends as soon as the hub signals this connection to
+/// close (held-message overflow, or a newer connection with the same client_id), so the
+/// client reconnects. Its [`ConnectionGuard`] unregisters the connection when it is dropped.
+/// When a newer connection takes over, the hub drains this channel at that moment, so nothing
+/// is delivered twice.
+struct EventsStream {
+    guard: ConnectionGuard,
+    heartbeat: tokio::time::Interval,
+    closed: Pin<Box<dyn Future<Output = ()> + Send>>,
+    ended: bool,
+}
+
+impl EventsStream {
+    #[cfg(test)]
+    fn new(hub: Arc<ConnectionHub>, registration: SseRegistration, heartbeat: Duration, slot: SseSlot) -> Self {
+        let guard = ConnectionGuard::new(hub, &registration, slot);
+        Self::with_guard(guard, registration, heartbeat)
+    }
+
+    /// The stream of `registration`, taking over its `guard`.
+    fn with_guard(guard: ConnectionGuard, registration: SseRegistration, heartbeat: Duration) -> Self {
+        let mut signal = registration.closed;
+        Self {
+            guard,
+            heartbeat: tokio::time::interval(heartbeat),
+            // Ends on `true`, or when the hub drops the sender (connection replaced/removed).
+            closed: Box::pin(async move {
+                let _ = signal.wait_for(|closed| *closed).await;
+            }),
+            ended: false,
+        }
+    }
+}
+
+impl Stream for EventsStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.ended {
+            return Poll::Ready(None);
+        }
+        if this.closed.as_mut().poll(cx).is_ready() {
+            this.ended = true;
+            return Poll::Ready(None);
+        }
+        let guard = &this.guard;
+        match guard.rx.poll_recv(cx) {
+            Poll::Ready(Some(message)) => {
+                // The read freed a slot: move held messages in.
+                guard.hub.flush_pending(&guard.client_id, guard.generation);
+                return Poll::Ready(Some(Ok(to_event(&message))));
+            }
+            Poll::Ready(None) => {
+                this.ended = true;
+                return Poll::Ready(None);
+            }
+            Poll::Pending => {}
+        }
+        if this.heartbeat.poll_tick(cx).is_ready() {
+            // Also flushes messages held after the client had already drained the channel.
+            guard.hub.flush_pending(&guard.client_id, guard.generation);
+            let ping = JsonRpcMessage::notification("ping", serde_json::json!({}));
+            return Poll::Ready(Some(Ok(to_event(&ping))));
+        }
+        Poll::Pending
     }
 }
 
@@ -674,6 +695,76 @@ pub(crate) mod tests {
         assert_eq!(got.len(), 2, "init, then the terminal once: {got:?}");
         assert_eq!(got[1].params.as_ref().unwrap()["execution_id"], "t");
         assert_eq!(hub.carry_count("c"), 0);
+    }
+
+    /// A handler dropped after registering but before its stream exists (here: while the
+    /// pending-request lookup hangs) unregisters its connection: what was sent to it is
+    /// carried over, not held for a stream that never comes, and the slot is released.
+    #[tokio::test]
+    async fn a_handler_dropped_before_streaming_unregisters() {
+        let guests = Arc::new(crate::guest::test_sessions(&["p"]));
+        let (token, _, _) = guests.mint_at(crate::guest::now_secs());
+        // A KV that accepts connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kv = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut socks = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                socks.push(sock);
+            }
+        });
+        let hub = Arc::new(ConnectionHub::new());
+        let state = sse_state(hub.clone(), &kv, Some(guests));
+        let mut handler = Box::pin(sse_handler(
+            State(state),
+            Query(SseParams { session_token: token.clone(), client_id: Some("c".into()) }),
+        ));
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut handler).await.is_err(), "stuck in the lookup");
+        assert!(hub.is_connected("c").await);
+        assert_eq!(hub.sse_slot_counts(&token), (1, 1));
+        assert!(hub.send_to_client("c", terminal("t")).await.unwrap(), "held until init");
+
+        drop(handler);
+        for _ in 0..100 {
+            if hub.sse_slot_counts(&token) == (0, 0) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!hub.is_connected("c").await, "unregistered");
+        assert_eq!(hub.sse_slot_counts(&token), (0, 0), "slot released");
+        assert_eq!(hub.carry_count("c"), 1, "the undelivered message is carried over");
+        assert!(!hub.send_to_client("c", terminal("u")).await.unwrap(), "no longer reported delivered");
+    }
+
+    /// A callback whose synthetic terminal state overflows the connection keeps its request
+    /// (202), and both the state and the result are carried over to the reconnection.
+    #[tokio::test]
+    async fn a_callback_overflowing_on_its_state_keeps_the_result() {
+        let (kv, deleted) = mock_kv(vec![("r".into(), pending("c", "s", "e1"))]).await;
+        let hub = Arc::new(ConnectionHub::new());
+        let reg = hub.register_sse(Some("c".into()), "s".into(), 1).await;
+        assert!(hub.send_init("c", reg.generation, JsonRpcMessage::response(json!(1), json!({"clientId": "c"}))).await);
+        for i in 0..MAX_PENDING_PER_CLIENT {
+            assert!(hub.send_to_client("c", terminal(&i.to_string())).await.unwrap());
+        }
+        let state = sse_state(hub.clone(), &kv, None);
+        assert_eq!(callback(&state, "r").await, axum::http::StatusCode::ACCEPTED);
+        assert!(deleted.lock().unwrap().is_empty(), "the request is kept");
+        reg.rx.close();
+        hub.unregister_connection("c", reg.generation).await;
+        assert_eq!(hub.carry_count("c"), MAX_PENDING_PER_CLIENT + 2);
+
+        let back = hub.register_sse(Some("c".into()), "s".into(), SSE_CHANNEL_CAPACITY).await;
+        assert!(hub.send_init("c", back.generation, JsonRpcMessage::response(json!(1), json!({"clientId": "c"}))).await);
+        let got: Vec<_> = std::iter::from_fn(|| back.rx.try_recv().ok()).collect();
+        assert_eq!(got.len(), 1 + MAX_PENDING_PER_CLIENT + 2);
+        let state_msg = &got[got.len() - 2];
+        assert_eq!(state_msg.method.as_deref(), Some("playbook/state"));
+        assert_eq!(state_msg.params.as_ref().unwrap()["execution_id"], "e1");
+        let result_msg = got.last().unwrap();
+        assert_eq!(result_msg.method.as_deref(), Some("playbook/result"));
+        assert_eq!(result_msg.params.as_ref().unwrap()["executionId"], "e1");
     }
 
     /// A mock EHDB KV face over `entries` (key -> value, any bucket): `Get` and `Scan` answer
