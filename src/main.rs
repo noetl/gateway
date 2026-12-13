@@ -35,6 +35,9 @@ mod connection_hub;
 mod dsl_public;
 mod ehdb_kv;
 mod event_feed;
+mod execution_stream;
+#[cfg(test)]
+mod execution_stream_routes_tests;
 mod graphql;
 mod guest;
 #[cfg(test)]
@@ -188,8 +191,12 @@ async fn main() -> anyhow::Result<()> {
              writer's SSE face (e.g. noetl-cmdbus-writer-0.noetl.svc.cluster.local:9105)."
         );
     }
+    // Per-execution streams (noetl/gui#15): fed by the same listener, before the
+    // legacy request-store route.
+    let execution_streams = Arc::new(execution_stream::ExecutionStreams::new());
     if let Err(error) = event_feed::start_ehdb_feed_listener(
         feed_addr.trim(),
+        execution_streams.clone(),
         request_store.clone(),
         connection_hub.clone(),
     )
@@ -382,11 +389,27 @@ async fn main() -> anyhow::Result<()> {
         .route("/sharding/preview", get(crate::sharding::get_shard_preview));
 
     // SSE routes for real-time callbacks (auth via query param)
+    // `/events/executions/{execution_id}` (crate::execution_stream): one execution's
+    // lifecycle with step results; public route, authenticated and owner-checked
+    // in the handler.
+    let execution_stream_state = Arc::new(execution_stream::ExecutionStreamState {
+        auth: auth_state.clone(),
+        policy: policy.clone(),
+        owners: Some(execution_owners.clone()),
+        streams: execution_streams.clone(),
+        heartbeat_interval_secs: config.transport.heartbeat_interval_secs,
+        max_lifetime: execution_stream::MAX_STREAM_LIFETIME,
+    });
     let sse_routes = Router::new()
         .route("/events", get(sse::sse_handler))
         .route("/api/internal/callback/async", post(sse::callback_handler))
         .route("/api/internal/progress", post(sse::progress_handler))
-        .with_state(sse_state.clone());
+        .with_state(sse_state.clone())
+        .merge(
+            Router::new()
+                .route("/events/executions/{execution_id}", get(execution_stream::stream_handler))
+                .with_state(execution_stream_state),
+        );
 
     // Push-ingress routes (noetl/ai-meta#90 Phase 3) + the gateway's first
     // /metrics surface.  POST /ingress/{listener} terminates untrusted
@@ -562,6 +585,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Runtime contract: GET /api/runtime/contract");
     tracing::info!("Internal endpoint: POST /api/internal/callback (for worker callbacks)");
     tracing::info!("SSE endpoint: GET /events?session_token=xxx (real-time callbacks)");
+    tracing::info!("Execution stream: GET /events/executions/{{execution_id}}?session_token=xxx (owner-checked)");
     tracing::info!("Async callback: POST /api/internal/callback/async (for async playbook results)");
     tracing::info!("Protected GraphQL: POST /graphql (requires authentication)");
     tracing::info!("Protected Proxy: /noetl/* -> NoETL /api/* (requires authentication)");

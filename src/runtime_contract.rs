@@ -17,7 +17,10 @@ use axum::{extract::State, routing::get, Json, Router};
 use serde_json::{json, Value};
 
 /// Bumped whenever the body gains or changes fields.
-pub const CONTRACT_VERSION: &str = "2026-12-11";
+pub const CONTRACT_VERSION: &str = "2026-12-12";
+
+/// Public route of the per-execution stream (`crate::execution_stream`).
+const EXECUTION_STREAM_ROUTE: &str = "GET /events/executions/{execution_id}?session_token=...";
 
 /// What the running gateway has mounted. `main` fills this in from the same values that
 /// decide which routers it merges. In scoped-app mode only `scoped_app` matters: every other
@@ -109,6 +112,7 @@ impl Surfaces {
             "POST /api/internal/callback/async",
             "POST /api/internal/progress",
             "GET /events?session_token=...",
+            EXECUTION_STREAM_ROUTE,
             "POST /api/auth/logout",
             "GET /sharding/preview",
             "GET /metrics",
@@ -267,6 +271,78 @@ impl Surfaces {
         block
     }
 
+    /// `GET /events/executions/{execution_id}` (`crate::execution_stream`). Standard mode only.
+    fn execution_stream(&self) -> Value {
+        use crate::execution_stream as es;
+        let mut block = json!({
+            "route": EXECUTION_STREAM_ROUTE,
+            "transport": "text/event-stream (SSE); JSON-RPC 2.0 notifications in data",
+            "authentication": {
+                "in_handler": true,
+                "accepted": [
+                    "query: session_token=<session_token>",
+                    "Authorization: Bearer <session_token>",
+                    "x-session-token: <session_token>",
+                    "cookie: session_token"
+                ],
+                "precedence": "In the order listed: the first non-empty one wins (an empty ?session_token= is ignored).",
+                "note": "Resolved exactly as auth_middleware does (guest tokens in guest mode, the session cache, then the auth backend). The query form exists because a browser EventSource cannot set headers."
+            },
+            "authorization": {
+                "admin": "May stream any execution.",
+                "non_admin": "Regular users and guest sessions may stream only an execution the same user (or guest) started; otherwise 404, the same as a missing one."
+            },
+            "errors": {
+                "400": "execution_id is not a positive decimal integer, or the path/query is malformed",
+                "401": "missing or invalid session",
+                "404": "execution not found (not owned or unknown)",
+                "429": "too many concurrent streams (per session or per pod); carries Retry-After (seconds)",
+                "503": "the session or execution ownership cannot be verified (backend unavailable or malformed owner record); details are logged, not returned"
+            },
+            "error_body": "{\"error\": \"<message>\"}, sent as a plain JSON response before any stream starts",
+            "response_headers": ["Cache-Control: no-store", "Referrer-Policy: no-referrer"],
+            "events": {
+                "playbook/state": {
+                    "sse_id": "event_id, when known",
+                    "params": ["execution_id", "event_id", "event_type", "step_name", "status", "at", "result", "result_truncated", "error"],
+                    "event_types": ["step.exit", "playbook.completed", "playbook.failed", "playbook.cancelled"],
+                    "ids": "execution_id and event_id are strings (event_id may be null)",
+                    "result": "The event's result for step.exit and playbook.completed; null for playbook.failed and playbook.cancelled. Larger than max_result_bytes when serialized: null with result_truncated true.",
+                    "error": "Error text, truncated to max_error_bytes; null when absent.",
+                    "never_forwarded": ["context", "meta", "worker_id"]
+                },
+                "stream/end": {
+                    "params": ["execution_id", "reason"],
+                    "reasons": {
+                        "terminal": "Sent after a terminal playbook/state (or when Last-Event-ID already names it).",
+                        "expired": "The stream reached max_lifetime_secs; reconnect or poll."
+                    },
+                    "note": "The stream closes after it. Clients must close their EventSource."
+                },
+                "ping": "Heartbeat notification."
+            },
+            "replay": "On connect, the pod's cached latest step.exit and terminal frame for the execution are sent first; when the execution is already terminal the stream then ends.",
+            "resume": "The Last-Event-ID header (or ?after=<event_id>; the header wins) seeds de-duplication: frames with that event_id are not re-sent. If it names the cached terminal frame, only stream/end is sent.",
+            "limits": {
+                "channel_capacity": es::CHANNEL_CAPACITY,
+                "max_field_bytes": es::MAX_FIELD_BYTES,
+                "recent_cache_bytes": es::RECENT_BYTES_BUDGET,
+                "max_streams_per_session_per_pod": es::MAX_STREAMS_PER_SESSION,
+                "max_streams_per_pod": es::MAX_STREAMS_PER_POD,
+                "max_result_bytes": es::MAX_RESULT_BYTES,
+                "max_error_bytes": es::MAX_ERROR_BYTES,
+                "max_lifetime_secs": es::MAX_STREAM_LIFETIME.as_secs(),
+                "recent_cache_executions": es::RECENT_CAPACITY,
+                "recent_cache_ttl_secs": es::RECENT_TTL.as_secs(),
+                "overflow": "Non-terminal frames are dropped when a client falls behind; terminal frames are always attempted."
+            }
+        });
+        if self.bypass() {
+            block["auth_bypass"] = json!("GATEWAY_AUTH_BYPASS is on: every non-guest token is treated as admin here too.");
+        }
+        block
+    }
+
     fn proxy_contract(&self) -> Value {
         let mut proxy = json!({
             "incoming_prefix": "/noetl/",
@@ -376,6 +452,10 @@ pub fn build(surfaces: &Surfaces, auth0: Option<Value>) -> Value {
             "mcp": "MCP servers are reached by NoETL worker tool execution, so activity is captured in NoETL command/event/execution state."
         }
     });
+
+    if surfaces.standard() {
+        body["execution_stream"] = surfaces.execution_stream();
+    }
 
     // Optional `auth0` block, consumed by `noetl context init --from-gateway <url>`.
     if let Some(auth0) = auth0 {
@@ -544,7 +624,64 @@ mod tests {
 
     #[test]
     fn contract_version_is_bumped() {
-        assert_eq!(build(&standard(), None)["contract_version"], "2026-12-11");
+        assert_eq!(build(&standard(), None)["contract_version"], "2026-12-12");
+    }
+
+    /// The per-execution stream (noetl/gui#15) is advertised in standard mode, with its auth,
+    /// error codes and limits taken from `crate::execution_stream` itself.
+    #[test]
+    fn the_execution_stream_is_documented_in_standard_mode_only() {
+        use crate::execution_stream as es;
+        let v = build(&standard(), None);
+        assert!(public(&v).contains(&EXECUTION_STREAM_ROUTE.to_string()));
+        assert!(!protected(&v).iter().any(|r| r.contains("/events/executions")));
+        let s = &v["execution_stream"];
+        assert_eq!(s["route"], EXECUTION_STREAM_ROUTE);
+        let errors: BTreeSet<&str> = s["errors"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(errors, BTreeSet::from(["400", "401", "404", "429", "503"]));
+        assert!(s["authorization"]["admin"].as_str().unwrap().contains("any execution"));
+        assert!(s["authorization"]["non_admin"].as_str().unwrap().contains("404"));
+        assert!(s["authentication"]["accepted"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("query: session_token=<session_token>")));
+        assert_eq!(
+            s["events"]["playbook/state"]["never_forwarded"],
+            json!(["context", "meta", "worker_id"])
+        );
+        let limits = &s["limits"];
+        assert_eq!(limits["max_streams_per_session_per_pod"], es::MAX_STREAMS_PER_SESSION);
+        assert_eq!(limits["max_streams_per_pod"], es::MAX_STREAMS_PER_POD);
+        assert_eq!(limits["channel_capacity"], es::CHANNEL_CAPACITY);
+        assert_eq!(limits["max_result_bytes"], es::MAX_RESULT_BYTES);
+        assert_eq!(limits["max_error_bytes"], es::MAX_ERROR_BYTES);
+        assert_eq!(limits["max_lifetime_secs"], es::MAX_STREAM_LIFETIME.as_secs());
+        assert_eq!(limits["max_field_bytes"], es::MAX_FIELD_BYTES);
+        assert_eq!(limits["recent_cache_bytes"], es::RECENT_BYTES_BUDGET);
+        let accepted: Vec<&str> = s["authentication"]["accepted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(accepted[0].starts_with("query") && accepted[1].starts_with("Authorization"));
+        assert!(accepted[2].starts_with("x-session-token") && accepted[3].starts_with("cookie"));
+        assert!(s["errors"]["429"].as_str().unwrap().contains("Retry-After"));
+        let reasons: BTreeSet<&str> = s["events"]["stream/end"]["reasons"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(reasons, BTreeSet::from(["expired", "terminal"]));
+        assert!(s["resume"].as_str().unwrap().contains("Last-Event-ID"));
+        assert!(s.get("auth_bypass").is_none());
+
+        let bypass = build(&Surfaces { auth_bypass: true, ..standard() }, None);
+        assert!(bypass["execution_stream"]["auth_bypass"].is_string());
+
+        let scoped = build(&scoped(), None);
+        assert!(scoped.get("execution_stream").is_none());
     }
 
     #[test]
@@ -568,7 +705,12 @@ mod tests {
         }
         assert_eq!(protected(&v), ["ANY /noetl/{*path}", "POST /graphql", "GET /graphql"]);
         // Mounted in standard mode but missing from the old contract.
-        for r in ["POST /api/auth/logout", "GET /sharding/preview", "GET /metrics"] {
+        for r in [
+            "POST /api/auth/logout",
+            "GET /sharding/preview",
+            "GET /metrics",
+            EXECUTION_STREAM_ROUTE,
+        ] {
             assert!(public.contains(&r.to_string()), "{r} missing from {public:?}");
         }
         // Nothing opt-in is advertised by default.
