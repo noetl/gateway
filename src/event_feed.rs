@@ -49,6 +49,7 @@
 //! the reader remembers the last `id:` it saw and resumes from it, so the gap is
 //! replayed rather than lost.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -56,7 +57,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::connection_hub::{ConnectionHub, JsonRpcMessage};
 use crate::execution_stream::ExecutionStreams;
@@ -150,17 +151,77 @@ pub async fn start_ehdb_feed_listener(
 
 /// Messages queued for the legacy `/events` route; past this, non-terminal ones are dropped.
 pub const LEGACY_QUEUE_CAPACITY: usize = 256;
-/// How long a terminal message may wait for room in the legacy queue.
-const TERMINAL_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// Executions whose terminal message is held while the legacy queue is full (latest terminal
+/// per execution); past this, the oldest is evicted.
+pub const PENDING_TERMINAL_CAPACITY: usize = 4096;
+/// The delivery task also checks for pending terminals this often, as a backstop to the notify.
+const PENDING_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 /// At most one "dropped" warning per this interval.
 const DROP_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Terminal messages that found the legacy queue full: the latest per execution, in arrival
+/// order, bounded by [`PENDING_TERMINAL_CAPACITY`].
+#[derive(Default)]
+struct PendingTerminals {
+    by_execution: HashMap<String, (u64, JsonRpcMessage)>,
+    /// `(execution_id, seq)`; entries whose seq no longer matches `by_execution` are stale.
+    order: VecDeque<(String, u64)>,
+    next_seq: u64,
+}
+
+impl PendingTerminals {
+    /// Hold `message` as `execution_id`'s pending terminal; returns how many were evicted.
+    fn push(&mut self, execution_id: String, message: JsonRpcMessage, capacity: usize) -> u64 {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        self.by_execution.insert(execution_id.clone(), (seq, message));
+        self.order.push_back((execution_id, seq));
+        let mut evicted = 0;
+        while self.by_execution.len() > capacity {
+            let Some((id, seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self.by_execution.get(&id).is_some_and(|(s, _)| *s == seq) {
+                self.by_execution.remove(&id);
+                evicted += 1;
+            }
+        }
+        // Repeated terminals for one execution leave stale order entries; keep them bounded.
+        if self.order.len() > 2 * capacity.max(1) {
+            let live = &self.by_execution;
+            self.order
+                .retain(|(id, seq)| live.get(id).is_some_and(|(s, _)| s == seq));
+        }
+        evicted
+    }
+
+    /// Take every pending terminal, oldest first.
+    fn drain(&mut self) -> Vec<(String, JsonRpcMessage)> {
+        let mut out = Vec::with_capacity(self.by_execution.len());
+        for (id, seq) in self.order.drain(..) {
+            if self.by_execution.get(&id).is_some_and(|(s, _)| *s == seq) {
+                if let Some((_, message)) = self.by_execution.remove(&id) {
+                    out.push((id, message));
+                }
+            }
+        }
+        self.by_execution.clear();
+        out
+    }
+}
+
 /// The legacy `/events` hand-off: compact `(execution_id, message)` pairs, built before
-/// queueing so the queue never holds full payloads (with `result`).
+/// queueing so the queue never holds full payloads (with `result`). The feed loop never waits
+/// on it: a non-terminal message that finds the queue full is dropped, and a terminal one is
+/// held in [`PendingTerminals`] for the delivery task, which is woken by `notify`.
 pub struct LegacyQueue {
     tx: mpsc::Sender<(String, JsonRpcMessage)>,
     hub: Arc<ConnectionHub>,
+    pending: Arc<Mutex<PendingTerminals>>,
+    pending_capacity: usize,
+    notify: Arc<Notify>,
     dropped: AtomicU64,
+    evicted: AtomicU64,
     last_warn: Mutex<Option<Instant>>,
 }
 
@@ -169,13 +230,22 @@ impl LegacyQueue {
         Self {
             tx,
             hub,
+            pending: Arc::default(),
+            pending_capacity: PENDING_TERMINAL_CAPACITY,
+            notify: Arc::new(Notify::new()),
             dropped: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
             last_warn: Mutex::new(None),
         }
     }
 
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, PendingTerminals> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Queue the client message for `payload`, if it has one and this pod has `/events`
-    /// clients. Terminal events wait (bounded) for room; others are dropped when full.
+    /// clients. Never waits for room: non-terminal messages are dropped when the queue is
+    /// full; terminal ones go to the pending-terminal store and wake the delivery task.
     async fn enqueue(&self, payload: &Value) {
         if self.hub.connection_count().await == 0 {
             return;
@@ -194,29 +264,37 @@ impl LegacyQueue {
         else {
             return;
         };
-        let item = (execution_id, message);
-        let delivered = if is_terminal(payload) {
-            matches!(
-                tokio::time::timeout(TERMINAL_SEND_TIMEOUT, self.tx.send(item)).await,
-                Ok(Ok(()))
-            )
-        } else {
-            !matches!(self.tx.try_send(item), Err(mpsc::error::TrySendError::Full(_)))
-        };
-        if !delivered {
-            self.note_drop();
+        match self.tx.try_send((execution_id, message)) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full((execution_id, message))) => {
+                if is_terminal(payload) {
+                    let evicted = self.lock_pending().push(execution_id, message, self.pending_capacity);
+                    self.notify.notify_one();
+                    if evicted > 0 {
+                        self.evicted.fetch_add(evicted, Ordering::Relaxed);
+                        self.warn_drops();
+                    }
+                } else {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    self.warn_drops();
+                }
+            }
         }
     }
 
-    /// Count a drop; warn at most once per [`DROP_WARN_INTERVAL`] with the count since.
-    fn note_drop(&self) {
-        self.dropped.fetch_add(1, Ordering::Relaxed);
+    /// Warn at most once per [`DROP_WARN_INTERVAL`] with the counts since the last warning.
+    fn warn_drops(&self) {
         let mut last = self.last_warn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if last.is_none_or(|t| now.duration_since(t) >= DROP_WARN_INTERVAL) {
             *last = Some(now);
-            let n = self.dropped.swap(0, Ordering::Relaxed);
-            tracing::warn!(dropped = n, "legacy /events delivery queue full; dropped lifecycle events");
+            let dropped = self.dropped.swap(0, Ordering::Relaxed);
+            let evicted = self.evicted.swap(0, Ordering::Relaxed);
+            tracing::warn!(
+                dropped,
+                evicted_terminals = evicted,
+                "legacy /events delivery queue full; dropped lifecycle events"
+            );
         }
     }
 }
@@ -238,14 +316,49 @@ fn is_terminal(payload: &Value) -> bool {
 /// Start the task that performs legacy request-store delivery, so its KV scan never blocks
 /// the feed loop or [`ExecutionStreams::publish`].
 fn spawn_legacy_delivery(request_store: Arc<RequestStore>, connection_hub: Arc<ConnectionHub>) -> LegacyQueue {
-    let (tx, mut rx) = mpsc::channel::<(String, JsonRpcMessage)>(LEGACY_QUEUE_CAPACITY);
-    let hub = connection_hub.clone();
-    tokio::spawn(async move {
-        while let Some((execution_id, message)) = rx.recv().await {
-            deliver_legacy(&execution_id, message, &request_store, &hub).await;
+    let (tx, rx) = mpsc::channel::<(String, JsonRpcMessage)>(LEGACY_QUEUE_CAPACITY);
+    let queue = LegacyQueue::new(tx, connection_hub.clone());
+    let pending = queue.pending.clone();
+    let notify = queue.notify.clone();
+    tokio::spawn(run_legacy_delivery(rx, pending, notify, move |execution_id, message| {
+        let request_store = request_store.clone();
+        let hub = connection_hub.clone();
+        async move { deliver_legacy(&execution_id, message, &request_store, &hub).await }
+    }));
+    queue
+}
+
+/// The legacy delivery loop: after each queued message, and whenever woken (notify, or every
+/// [`PENDING_FLUSH_INTERVAL`]), deliver every pending terminal. Ends when the queue closes.
+async fn run_legacy_delivery<F, Fut>(
+    mut rx: mpsc::Receiver<(String, JsonRpcMessage)>,
+    pending: Arc<Mutex<PendingTerminals>>,
+    notify: Arc<Notify>,
+    deliver: F,
+) where
+    F: Fn(String, JsonRpcMessage) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    loop {
+        let open = tokio::select! {
+            item = rx.recv() => match item {
+                Some((execution_id, message)) => {
+                    deliver(execution_id, message).await;
+                    true
+                }
+                None => false,
+            },
+            _ = notify.notified() => true,
+            _ = tokio::time::sleep(PENDING_FLUSH_INTERVAL) => true,
+        };
+        let terminals = pending.lock().unwrap_or_else(|e| e.into_inner()).drain();
+        for (execution_id, message) in terminals {
+            deliver(execution_id, message).await;
         }
-    });
-    LegacyQueue::new(tx, connection_hub)
+        if !open {
+            return;
+        }
+    }
 }
 
 /// One connection's lifetime: request the feed from `cursor`, then forward
@@ -459,7 +572,7 @@ mod tests {
     ) -> (LegacyQueue, mpsc::Receiver<(String, JsonRpcMessage)>) {
         let hub = Arc::new(ConnectionHub::new());
         if connected {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(crate::connection_hub::SSE_CHANNEL_CAPACITY);
             std::mem::forget(rx);
             hub.register_sse("c1".into(), "tok".into(), tx).await;
         }
@@ -507,26 +620,107 @@ mod tests {
         assert!(legacy_rx.try_recv().is_err());
     }
 
-    /// A terminal event waits for room in a full legacy queue instead of being dropped.
+    fn event_type(message: &JsonRpcMessage) -> String {
+        message.params.as_ref().unwrap()["event_type"].as_str().unwrap().to_string()
+    }
+
+    /// A terminal event that finds the legacy queue full is held as pending, without the feed
+    /// loop waiting, and the delivery task is woken.
     #[tokio::test]
-    async fn a_terminal_event_waits_for_room_in_the_legacy_queue() {
+    async fn a_terminal_event_on_a_full_queue_is_held_without_waiting() {
         let streams = Arc::new(ExecutionStreams::new());
-        let (legacy, mut legacy_rx) = legacy_queue(1, true).await;
+        let (legacy, _legacy_rx) = legacy_queue(1, true).await;
         let step = serde_json::json!({"event_type": "step.exit", "execution_id": 80});
+        forward(step.clone(), &streams, &legacy).await;
         forward(step, &streams, &legacy).await;
-        let drain = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let first = legacy_rx.recv().await;
-            let second = legacy_rx.recv().await;
-            (first, second)
-        });
         let done = serde_json::json!({"event_type": "playbook.failed", "execution_id": 80});
-        forward(done, &streams, &legacy).await;
-        let (first, second) = drain.await.unwrap();
-        assert!(first.is_some());
-        let (_, message) = second.expect("terminal not dropped");
-        assert_eq!(message.params.unwrap()["event_type"], "playbook.failed");
-        assert_eq!(legacy.dropped.load(Ordering::Relaxed), 0);
+        tokio::time::timeout(Duration::from_millis(100), forward(done, &streams, &legacy))
+            .await
+            .expect("the feed loop never waits on legacy delivery");
+        // The progress drop was counted and reported (the warning resets the counters).
+        assert!(legacy.last_warn.lock().unwrap().is_some());
+        assert_eq!(legacy.evicted.load(Ordering::Relaxed), 0);
+        let pending = legacy.lock_pending().drain();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, "80");
+        assert_eq!(event_type(&pending[0].1), "playbook.failed");
+        // The notify permit is stored for the delivery task.
+        tokio::time::timeout(Duration::from_millis(100), legacy.notify.notified())
+            .await
+            .expect("delivery task woken");
+    }
+
+    /// The delivery task delivers a pending terminal when notified, even with the queue
+    /// stalled behind it, and after each queued message.
+    #[tokio::test]
+    async fn the_delivery_task_flushes_pending_terminals() {
+        let hub = Arc::new(ConnectionHub::new());
+        let (tx, rx) = mpsc::channel(1);
+        let legacy = LegacyQueue::new(tx.clone(), hub);
+        let delivered = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let sink = delivered.clone();
+        let task = tokio::spawn(run_legacy_delivery(
+            rx,
+            legacy.pending.clone(),
+            legacy.notify.clone(),
+            move |id, message| {
+                let sink = sink.clone();
+                async move { sink.lock().unwrap().push((id, event_type(&message))) }
+            },
+        ));
+        let terminal = |id: &str| {
+            crate::playbook_state::build_state_message(
+                None,
+                &serde_json::json!({"event_type": "playbook.completed", "execution_id": id}),
+            )
+            .unwrap()
+        };
+        let evicted = legacy.lock_pending().push("81".into(), terminal("81"), 8);
+        assert_eq!(evicted, 0);
+        legacy.notify.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*delivered.lock().unwrap(), [("81".to_string(), "playbook.completed".to_string())]);
+
+        let step = crate::playbook_state::build_state_message(
+            None,
+            &serde_json::json!({"event_type": "step.exit", "execution_id": "82"}),
+        )
+        .unwrap();
+        legacy.lock_pending().push("83".into(), terminal("83"), 8);
+        tx.send(("82".into(), step)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let got: Vec<String> = delivered.lock().unwrap().iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(got, ["81", "82", "83"]);
+        drop((tx, legacy));
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("ends when the queue closes")
+            .unwrap();
+    }
+
+    /// The pending store keeps the latest terminal per execution and evicts the oldest
+    /// execution only past its capacity.
+    #[test]
+    fn pending_terminals_are_latest_per_execution_and_bounded() {
+        let msg = |t: &str| JsonRpcMessage::notification("playbook/state", serde_json::json!({"event_type": t}));
+        let mut pending = PendingTerminals::default();
+        assert_eq!(pending.push("a".into(), msg("playbook.completed"), 2), 0);
+        assert_eq!(pending.push("a".into(), msg("playbook.failed"), 2), 0);
+        assert_eq!(pending.push("b".into(), msg("playbook.completed"), 2), 0);
+        assert_eq!(pending.push("c".into(), msg("playbook.completed"), 2), 1, "a evicted");
+        let drained = pending.drain();
+        let ids: Vec<&str> = drained.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["b", "c"]);
+        assert!(pending.drain().is_empty());
+
+        // Repeated terminals for one execution keep one entry and a bounded order queue.
+        for _ in 0..100 {
+            pending.push("x".into(), msg("playbook.completed"), 4);
+        }
+        assert!(pending.order.len() <= 8);
+        let drained = pending.drain();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(event_type(&drained[0].1), "playbook.completed");
     }
 
     /// A stalled legacy route (full queue) never blocks the execution streams.

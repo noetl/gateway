@@ -16,11 +16,10 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 
-use crate::connection_hub::{ConnectionHub, JsonRpcMessage, SseSender};
+use crate::connection_hub::{ConnectionHub, JsonRpcMessage, SseSender, SSE_CHANNEL_CAPACITY};
 use crate::request_store::{PendingRequest, RequestStore};
 use crate::session_cache::SessionCache;
 
@@ -132,8 +131,9 @@ pub async fn sse_handler(
     // Generate or reuse client_id
     let client_id = params.client_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    // Create channel for sending events to client
-    let (tx, rx): (SseSender, mpsc::UnboundedReceiver<JsonRpcMessage>) = mpsc::unbounded_channel();
+    // Create the bounded channel for sending events to the client (see `ConnectionHub::send_to_client`
+    // for the overflow policy).
+    let (tx, mut rx): (SseSender, mpsc::Receiver<JsonRpcMessage>) = mpsc::channel(SSE_CHANNEL_CAPACITY);
 
     // Register connection
     state
@@ -184,7 +184,8 @@ pub async fn sse_handler(
         serde_json::to_value(init_response).unwrap_or_default(),
     );
 
-    let _ = tx.send(init_msg);
+    // Through the hub, so it queues behind (not ahead of) anything already sent or held.
+    let _ = state.connection_hub.send_to_client(&client_id, init_msg).await;
 
     tracing::info!(
         "SSE connection established: client_id={}, user={}",
@@ -192,19 +193,28 @@ pub async fn sse_handler(
         caller
     );
 
-    // Create stream from receiver
-    let message_stream = UnboundedReceiverStream::new(rx);
-
     // Clone for cleanup
     let hub = state.connection_hub.clone();
     let client_id_for_cleanup = client_id.clone();
     let heartbeat_interval = state.heartbeat_interval_secs;
 
-    // Create heartbeat stream
+    // Stream from the receiver; each read frees a slot, so held messages are flushed in.
+    let (flush_hub, flush_id, flush_tx) = (hub.clone(), client_id.clone(), tx.clone());
+    let message_stream = async_stream::stream! {
+        while let Some(message) = rx.recv().await {
+            yield message;
+            flush_hub.flush_pending(&flush_id, &flush_tx);
+        }
+    };
+
+    // Create heartbeat stream; it also flushes held messages, in case they were held after
+    // the client had already drained the channel.
+    let (beat_hub, beat_id) = (hub.clone(), client_id.clone());
     let heartbeat_stream = async_stream::stream! {
         let mut interval = tokio::time::interval(Duration::from_secs(heartbeat_interval));
         loop {
             interval.tick().await;
+            beat_hub.flush_pending(&beat_id, &tx);
             let ping = JsonRpcMessage::notification("ping", serde_json::json!({}));
             yield ping;
         }
@@ -212,7 +222,7 @@ pub async fn sse_handler(
 
     // Merge message stream with heartbeat
     let combined_stream = futures::stream::select(
-        message_stream,
+        Box::pin(message_stream),
         Box::pin(heartbeat_stream) as std::pin::Pin<Box<dyn Stream<Item = JsonRpcMessage> + Send>>,
     );
 

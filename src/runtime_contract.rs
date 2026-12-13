@@ -334,7 +334,8 @@ impl Surfaces {
                 "max_lifetime_secs": es::MAX_STREAM_LIFETIME.as_secs(),
                 "recent_cache_executions": es::RECENT_CAPACITY,
                 "recent_cache_ttl_secs": es::RECENT_TTL.as_secs(),
-                "overflow": "Non-terminal frames are dropped when a client falls behind; terminal frames are always attempted."
+                "queued_bytes_budget_per_pod": es::QUEUED_BYTES_BUDGET,
+                "overflow": "Non-terminal frames are dropped when a client's channel is full or the pod's queued_bytes_budget_per_pod is reached. A terminal frame that does not fit (full channel or over budget) detaches the client: its stream drains the frames already queued, then sends that terminal frame and stream/end {reason: terminal}."
             }
         });
         if self.bypass() {

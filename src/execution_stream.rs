@@ -251,9 +251,25 @@ pub fn build_frame(payload: &Value) -> Option<Frame> {
     })
 }
 
+/// The terminal frame handed to a subscriber detached because that frame did not fit (full
+/// channel or queued-bytes budget); its stream sends it after draining the channel.
+pub type AttachedTerminal = Arc<Mutex<Option<Arc<Frame>>>>;
+
+fn take_attached(attached: &AttachedTerminal) -> Option<Arc<Frame>> {
+    attached.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 struct Subscriber {
     id: u64,
     tx: mpsc::Sender<Arc<Frame>>,
+    attached: AttachedTerminal,
+}
+
+impl Subscriber {
+    /// Hand `frame` to the subscriber directly; the caller then detaches it.
+    fn attach(&self, frame: &Arc<Frame>) {
+        *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame.clone());
+    }
 }
 
 /// The limit slot held by one stream; released exactly once (expiry or guard drop).
@@ -422,6 +438,8 @@ pub struct Subscription {
     pub guard: SubscriberGuard,
     /// Set when the lifetime timer detached this subscriber.
     pub expired: Arc<AtomicBool>,
+    /// The terminal frame that detached this subscriber because it did not fit its channel.
+    pub attached: AttachedTerminal,
 }
 
 /// Releases the subscriber and its limit slots when the stream is dropped (client gone,
@@ -468,11 +486,16 @@ impl ExecutionStreams {
         let id = inner.next_id;
         inner.slots.insert(id, Slot { session: session.to_string() });
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let attached = AttachedTerminal::default();
         inner
             .subscribers
             .entry(execution_id.to_string())
             .or_default()
-            .push(Subscriber { id, tx });
+            .push(Subscriber {
+                id,
+                tx,
+                attached: attached.clone(),
+            });
         let snapshot = inner
             .live_recent(execution_id, Instant::now())
             .map(Recent::snapshot)
@@ -491,6 +514,7 @@ impl ExecutionStreams {
                 timer: None,
             },
             expired: Arc::new(AtomicBool::new(false)),
+            attached,
         })
     }
 
@@ -537,8 +561,11 @@ impl ExecutionStreams {
     /// Cache `frame` and deliver it to this pod's subscribers of its execution.
     ///
     /// A frame whose `event_id` equals the cached one of the same kind is a replay (feed
-    /// reconnect) and is ignored. A full channel drops a non-terminal frame; for a terminal
-    /// frame it detaches the subscriber, whose stream then sends the cached terminal itself.
+    /// reconnect) and is ignored. A full channel (or the pod's queued-bytes budget) drops a
+    /// non-terminal frame; a terminal frame that does not fit is attached to the subscriber,
+    /// which is then detached: its stream drains the channel, then sends that frame and
+    /// `stream/end`, independent of the evictable cache. The attached frame is the cache's
+    /// `Arc`, not a queued copy, so it is not counted in the queued bytes.
     pub fn publish(&self, frame: Frame) {
         let frame = Arc::new(frame);
         let mut inner = self.lock();
@@ -575,7 +602,11 @@ impl ExecutionStreams {
         subs.retain(|s| {
             if queued.load(Ordering::SeqCst) + len > budget {
                 tracing::debug!(execution_id = %frame.execution_id, terminal = frame.terminal, "queued-bytes budget exhausted");
-                return !frame.terminal;
+                if frame.terminal {
+                    s.attach(&frame);
+                    return false;
+                }
+                return true;
             }
             // Counted before sending so a fast receiver cannot subtract it first.
             queued.fetch_add(len, Ordering::SeqCst);
@@ -586,7 +617,11 @@ impl ExecutionStreams {
                     match e {
                         mpsc::error::TrySendError::Full(_) => {
                             tracing::debug!(execution_id = %frame.execution_id, terminal = frame.terminal, "execution stream full");
-                            !frame.terminal
+                            if frame.terminal {
+                                s.attach(&frame);
+                                return false;
+                            }
+                            true
                         }
                         mpsc::error::TrySendError::Closed(_) => false,
                     }
@@ -845,7 +880,7 @@ pub fn event_stream(
     last_event_id: Option<String>,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send {
     async_stream::stream! {
-        let Subscription { snapshot, mut rx, guard, expired } = subscription;
+        let Subscription { snapshot, mut rx, guard, expired, attached } = subscription;
         let _guard = guard;
         let mut seen = SeenIds::seeded(last_event_id);
         for frame in snapshot {
@@ -874,12 +909,15 @@ pub fn event_stream(
                         return;
                     }
                 }
-                // Detached: by the lifetime timer, or by the registry (a terminal frame met a
-                // full channel), in which case the cached terminal is sent, best effort.
+                // Detached: by the lifetime timer, or by the registry because a terminal frame
+                // did not fit, in which case that attached frame is sent (the cached terminal
+                // is only a fallback).
                 Next::Frame(None) => {
                     if expired.load(Ordering::SeqCst) {
                         yield end_event(&execution_id, "expired");
-                    } else if let Some(frame) = streams.cached_terminal(&execution_id) {
+                    } else if let Some(frame) =
+                        take_attached(&attached).or_else(|| streams.cached_terminal(&execution_id))
+                    {
                         if seen.first_time(&frame) {
                             yield frame_event(&frame);
                         }
@@ -1211,6 +1249,65 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 2);
+        assert_eq!(streams.queued_bytes(), 0);
+    }
+
+    /// The SSE body of `sub` as text (the stream must end on its own).
+    async fn body_text(sub: Subscription, streams: &Arc<ExecutionStreams>, execution_id: &str) -> String {
+        let stream = event_stream(sub, streams.clone(), execution_id.to_string(), Duration::from_secs(60), None);
+        let body = Sse::new(stream).into_response().into_body();
+        let bytes = tokio::time::timeout(Duration::from_secs(5), axum::body::to_bytes(body, usize::MAX))
+            .await
+            .expect("the stream ends")
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// A terminal that meets a full channel is attached to the subscriber, so the stream still
+    /// ends with it and `stream/end` after the cache has lost it.
+    #[tokio::test]
+    async fn a_detached_stream_sends_its_attached_terminal_after_cache_eviction() {
+        let streams = Arc::new(ExecutionStreams::new());
+        let sub = streams.subscribe("11", "s").unwrap();
+        for i in 0..(CHANNEL_CAPACITY + 3) {
+            streams.publish(step(11, i));
+        }
+        streams.publish(
+            build_frame(&json!({"event_type": "playbook.failed", "execution_id": 11, "event_id": "t"})).unwrap(),
+        );
+        assert_eq!(streams.subscriber_count(), 0, "detached");
+        assert!(sub.attached.lock().unwrap().as_ref().is_some_and(|f| f.terminal));
+        // Push the execution out of the cache.
+        for i in 1000..(1000 + RECENT_CAPACITY as u64 + 5) {
+            streams.publish(step(i, 1));
+        }
+        assert!(streams.cached_terminal("11").is_none(), "evicted from the cache");
+
+        let text = body_text(sub, &streams, "11").await;
+        assert_eq!(text.matches("event: playbook/state").count(), CHANNEL_CAPACITY + 1, "{text}");
+        let terminal = text.find("\"event_type\":\"playbook.failed\"").expect("attached terminal sent");
+        let end = text.find("event: stream/end").expect("stream/end sent");
+        assert!(terminal < end && text[end..].contains("\"reason\":\"terminal\""), "{text}");
+        assert_eq!(streams.queued_bytes(), 0);
+    }
+
+    /// The same for a terminal stopped by the pod's queued-bytes budget.
+    #[tokio::test]
+    async fn a_terminal_over_the_budget_is_attached() {
+        let len = step(12, 1).data.len();
+        let streams = Arc::new(ExecutionStreams {
+            queued_budget: len,
+            ..ExecutionStreams::default()
+        });
+        let sub = streams.subscribe("12", "s").unwrap();
+        streams.publish(step(12, 1));
+        streams.publish(build_frame(&json!({"event_type": "playbook.completed", "execution_id": 12})).unwrap());
+        assert_eq!(streams.subscriber_count(), 0);
+        assert_eq!(streams.queued_bytes(), len, "the attached frame is not counted");
+        streams.lock().recent.clear();
+        let text = body_text(sub, &streams, "12").await;
+        assert!(text.contains("\"event_type\":\"playbook.completed\""), "{text}");
+        assert!(text.contains("event: stream/end"), "{text}");
         assert_eq!(streams.queued_bytes(), 0);
     }
 

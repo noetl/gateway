@@ -4,7 +4,7 @@
 //! routes playbook callback results to the appropriate client.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
 
@@ -93,8 +93,42 @@ pub mod error_codes {
     pub const PERMISSION_DENIED: i32 = -32003;
 }
 
-/// SSE sender channel
-pub type SseSender = mpsc::UnboundedSender<JsonRpcMessage>;
+/// Messages buffered per `/events` SSE client. Past this, droppable messages (progress,
+/// non-terminal `playbook/state`, `ping`) are dropped; others are held per client (see
+/// [`MAX_PENDING_PER_CLIENT`]) and flushed as the client reads.
+pub const SSE_CHANNEL_CAPACITY: usize = 256;
+/// Undroppable messages (terminal `playbook/state`, `playbook/result`, responses) held per SSE
+/// client while its channel is full; past this, the oldest is dropped with a warning.
+pub const MAX_PENDING_PER_CLIENT: usize = 16;
+
+/// SSE sender channel (bounded, [`SSE_CHANNEL_CAPACITY`])
+pub type SseSender = mpsc::Sender<JsonRpcMessage>;
+
+/// `true` for messages that may be dropped when a client falls behind: `ping`,
+/// `playbook/progress`, and `playbook/state` other than a terminal (`playbook.completed` /
+/// `playbook.failed` / `playbook.cancelled`, either spelling).
+pub fn is_droppable(message: &JsonRpcMessage) -> bool {
+    match message.method.as_deref() {
+        Some("ping") | Some("playbook/progress") => true,
+        Some("playbook/state") => !message
+            .params
+            .as_ref()
+            .and_then(|p| p.get("event_type"))
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| {
+                matches!(
+                    t,
+                    "playbook.completed"
+                        | "playbook_completed"
+                        | "playbook.failed"
+                        | "playbook_failed"
+                        | "playbook.cancelled"
+                        | "playbook_cancelled"
+                )
+            }),
+        _ => false,
+    }
+}
 
 /// WebSocket sender channel (Phase 2)
 pub type WsSender = mpsc::UnboundedSender<JsonRpcMessage>;
@@ -123,6 +157,19 @@ pub struct ConnectionHub {
     connections: Arc<RwLock<HashMap<String, ClientConnection>>>,
     /// Session to clients mapping (one session can have multiple clients/tabs)
     session_clients: Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    /// Undroppable messages waiting for room in an SSE client's full channel, at most
+    /// [`MAX_PENDING_PER_CLIENT`] per client; removed on unregister.
+    pending: Arc<std::sync::Mutex<HashMap<String, VecDeque<JsonRpcMessage>>>>,
+}
+
+/// Outcome of flushing a client's pending messages into its channel.
+enum Flush {
+    /// Nothing is pending any more.
+    Empty,
+    /// Messages are still pending (the channel is full).
+    Backlog,
+    /// The client's channel is closed.
+    Closed,
 }
 
 impl ConnectionHub {
@@ -130,7 +177,84 @@ impl ConnectionHub {
         Self {
             connections: Arc::new(RwLock::new(HashMap::new())),
             session_clients: Arc::new(RwLock::new(HashMap::new())),
+            pending: Arc::default(),
         }
+    }
+
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, HashMap<String, VecDeque<JsonRpcMessage>>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Move `client_id`'s pending messages into `sender` while it has room, in order.
+    fn flush_locked(
+        pending: &mut HashMap<String, VecDeque<JsonRpcMessage>>,
+        client_id: &str,
+        sender: &SseSender,
+    ) -> Flush {
+        let Some(queue) = pending.get_mut(client_id) else {
+            return Flush::Empty;
+        };
+        while let Some(message) = queue.pop_front() {
+            match sender.try_send(message) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(message)) => {
+                    queue.push_front(message);
+                    return Flush::Backlog;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    pending.remove(client_id);
+                    return Flush::Closed;
+                }
+            }
+        }
+        pending.remove(client_id);
+        Flush::Empty
+    }
+
+    /// Deliver `client_id`'s pending messages that now fit; called by the SSE stream as it
+    /// reads (and on its heartbeat).
+    pub fn flush_pending(&self, client_id: &str, sender: &SseSender) {
+        let mut pending = self.lock_pending();
+        if pending.contains_key(client_id) {
+            Self::flush_locked(&mut pending, client_id, sender);
+        }
+    }
+
+    /// Messages held for `client_id` (tests and diagnostics).
+    pub fn pending_count(&self, client_id: &str) -> usize {
+        self.lock_pending().get(client_id).map_or(0, VecDeque::len)
+    }
+
+    /// Send to a bounded SSE channel without waiting. Pending messages go first, so order is
+    /// kept. When there is no room, a droppable message is dropped (`false`); any other is held
+    /// for the client (`true`). Call with the connections lock held, so an unregister cannot
+    /// race the hold.
+    fn send_sse(&self, client_id: &str, sender: &SseSender, message: JsonRpcMessage) -> bool {
+        let mut pending = self.lock_pending();
+        let message = match Self::flush_locked(&mut pending, client_id, sender) {
+            Flush::Closed => return false,
+            Flush::Backlog => message,
+            Flush::Empty => match sender.try_send(message) {
+                Ok(()) => return true,
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                Err(mpsc::error::TrySendError::Full(message)) => message,
+            },
+        };
+        let short = &client_id[..8.min(client_id.len())];
+        if is_droppable(&message) {
+            tracing::debug!(client_id = short, "SSE client channel full; dropped a droppable message");
+            return false;
+        }
+        let queue = pending.entry(client_id.to_string()).or_default();
+        queue.push_back(message);
+        if queue.len() > MAX_PENDING_PER_CLIENT {
+            queue.pop_front();
+            tracing::warn!(
+                client_id = short,
+                "SSE client too far behind; dropped its oldest held message"
+            );
+        }
+        true
     }
 
     /// Register a new SSE connection
@@ -188,6 +312,7 @@ impl ConnectionHub {
     /// Unregister a connection (on disconnect)
     pub async fn unregister(&self, client_id: &str) {
         let mut connections = self.connections.write().await;
+        self.lock_pending().remove(client_id);
         if let Some(conn) = connections.remove(client_id) {
             // Remove from session mapping
             let mut session_clients = self.session_clients.write().await;
@@ -212,7 +337,7 @@ impl ConnectionHub {
         if let Some(conn) = connections.get(client_id) {
             match &conn.connection {
                 ConnectionType::Sse(sender) => {
-                    if sender.send(message).is_ok() {
+                    if self.send_sse(client_id, sender, message) {
                         tracing::debug!("Message sent to client: {}", &client_id[..8.min(client_id.len())]);
                         return Ok(true);
                     }
@@ -275,7 +400,10 @@ impl ConnectionHub {
 
         for (client_id, conn) in connections.iter() {
             let result = match &conn.connection {
-                ConnectionType::Sse(sender) => sender.send(message.clone()).is_ok(),
+                // A full channel skips the ping: the client is behind, not idle.
+                ConnectionType::Sse(sender) => {
+                    !matches!(sender.try_send(message.clone()), Err(mpsc::error::TrySendError::Closed(_)))
+                }
                 ConnectionType::WebSocket(sender) => sender.send(message.clone()).is_ok(),
             };
             if !result {
@@ -288,5 +416,100 @@ impl ConnectionHub {
 impl Default for ConnectionHub {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn state(execution_id: &str, event_type: &str) -> JsonRpcMessage {
+        JsonRpcMessage::notification(
+            "playbook/state",
+            json!({"execution_id": execution_id, "event_type": event_type}),
+        )
+    }
+
+    fn event_type(message: &JsonRpcMessage) -> Option<String> {
+        message.params.as_ref()?.get("event_type")?.as_str().map(str::to_string)
+    }
+
+    async fn hub_with_client(capacity: usize) -> (ConnectionHub, mpsc::Receiver<JsonRpcMessage>, SseSender) {
+        let hub = ConnectionHub::new();
+        let (tx, rx) = mpsc::channel(capacity);
+        hub.register_sse("client-1".into(), "session".into(), tx.clone()).await;
+        (hub, rx, tx)
+    }
+
+    #[test]
+    fn terminal_states_and_results_are_not_droppable() {
+        assert!(is_droppable(&state("1", "step.exit")));
+        assert!(is_droppable(&JsonRpcMessage::notification("ping", json!({}))));
+        assert!(is_droppable(&JsonRpcMessage::notification("playbook/progress", json!({}))));
+        for t in ["playbook.completed", "playbook_failed", "playbook.cancelled"] {
+            assert!(!is_droppable(&state("1", t)), "{t}");
+        }
+        assert!(!is_droppable(&JsonRpcMessage::notification("playbook/result", json!({}))));
+        assert!(!is_droppable(&JsonRpcMessage::response(json!(1), json!({}))));
+    }
+
+    /// A full channel drops progress but holds a terminal, which is delivered, in order, once
+    /// the client reads; memory per client stays bounded.
+    #[tokio::test]
+    async fn a_full_channel_drops_progress_and_holds_terminals() {
+        let (hub, mut rx, tx) = hub_with_client(2).await;
+        assert!(hub.send_to_client("client-1", state("1", "step.exit")).await.unwrap());
+        assert!(hub.send_to_client("client-1", state("1", "step.exit")).await.unwrap());
+        assert!(!hub.send_to_client("client-1", state("1", "step.exit")).await.unwrap(), "dropped");
+        assert!(hub.send_to_client("client-1", state("1", "playbook.completed")).await.unwrap());
+        assert_eq!(hub.pending_count("client-1"), 1);
+        // With a backlog, later progress is dropped and later terminals queue behind it.
+        assert!(!hub.send_to_client("client-1", state("2", "step.exit")).await.unwrap());
+        assert!(hub.send_to_client("client-1", state("2", "playbook.failed")).await.unwrap());
+        assert_eq!(hub.pending_count("client-1"), 2);
+
+        let mut got = Vec::new();
+        while got.len() < 4 {
+            let message = rx.recv().await.unwrap();
+            got.push(event_type(&message).unwrap());
+            hub.flush_pending("client-1", &tx);
+        }
+        assert_eq!(got, ["step.exit", "step.exit", "playbook.completed", "playbook.failed"]);
+        assert_eq!(hub.pending_count("client-1"), 0);
+
+        // Bounded: the held queue never exceeds its cap.
+        for i in 0..(MAX_PENDING_PER_CLIENT + 10) {
+            hub.send_to_client("client-1", state(&i.to_string(), "playbook.completed")).await.unwrap();
+        }
+        assert_eq!(hub.pending_count("client-1"), MAX_PENDING_PER_CLIENT);
+    }
+
+    /// Held messages are released on unregister, and a closed channel holds nothing.
+    #[tokio::test]
+    async fn held_messages_are_cleaned_up() {
+        let (hub, rx, _tx) = hub_with_client(1).await;
+        hub.send_to_client("client-1", state("1", "step.exit")).await.unwrap();
+        hub.send_to_client("client-1", state("1", "playbook.completed")).await.unwrap();
+        assert_eq!(hub.pending_count("client-1"), 1);
+        hub.unregister("client-1").await;
+        assert_eq!(hub.pending_count("client-1"), 0);
+        assert!(!hub.send_to_client("client-1", state("1", "playbook.completed")).await.unwrap());
+
+        let (hub, rx2, _tx) = hub_with_client(1).await;
+        drop((rx, rx2));
+        assert!(!hub.send_to_client("client-1", state("1", "playbook.completed")).await.unwrap());
+        assert_eq!(hub.pending_count("client-1"), 0);
+    }
+
+    /// A ping to a full channel is skipped, not queued.
+    #[tokio::test]
+    async fn broadcast_ping_skips_a_full_channel() {
+        let (hub, mut rx, _tx) = hub_with_client(1).await;
+        hub.send_to_client("client-1", state("1", "step.exit")).await.unwrap();
+        hub.broadcast_ping().await;
+        assert_eq!(hub.pending_count("client-1"), 0);
+        assert_eq!(event_type(&rx.recv().await.unwrap()).as_deref(), Some("step.exit"));
+        assert!(rx.try_recv().is_err());
     }
 }
