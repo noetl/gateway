@@ -17,7 +17,7 @@ use axum::{extract::State, routing::get, Json, Router};
 use serde_json::{json, Value};
 
 /// Bumped whenever the body gains or changes fields.
-pub const CONTRACT_VERSION: &str = "2026-12-12";
+pub const CONTRACT_VERSION: &str = "2026-12-16";
 
 /// Public route of the per-execution stream (`crate::execution_stream`).
 const EXECUTION_STREAM_ROUTE: &str = "GET /events/executions/{execution_id}?session_token=...";
@@ -285,7 +285,7 @@ impl Surfaces {
                     "x-session-token: <session_token>",
                     "cookie: session_token"
                 ],
-                "precedence": "Checked in the order listed. A ?session_token= that is absent, empty or whitespace-only is ignored and the headers are checked instead; any other ?session_token= is used. Among the headers, the first source that is present is used, and the later ones are not consulted: Authorization when its value starts with \"Bearer \" (the text after that prefix), else X-Session-Token when present, else the session_token cookie. If that chosen header or cookie is empty or whitespace-only, the request is rejected with 401; it does not fall through to the next source.",
+                "precedence": "Checked in the order listed. A ?session_token= that is absent, empty or whitespace-only is ignored and the headers are checked instead; any other ?session_token= is used as sent. The header sources are tried in this order: the first Authorization header, only if its value starts with the case-sensitive prefix \"Bearer \" (the token is the text after that prefix); otherwise the first X-Session-Token header, if its value is visible ASCII; otherwise the session_token cookie in the first Cookie header, if that header is visible ASCII. An Authorization header whose value does not start with \"Bearer \" is skipped (for example Basic, a lowercase bearer, or a bare \"Bearer\"). HTTP/1 removes trailing spaces and tabs from header values, so \"Authorization: Bearer \" with an empty token arrives as \"Bearer\" and is skipped the same way. Once a header or cookie source is selected, the later sources are not consulted: if the selected value is empty or whitespace-only (for example an empty X-Session-Token, or \"session_token=\" with an empty value), the request is rejected with 401. If no source supplies a token, the request is rejected with 401.",
                 "note": "Resolved exactly as auth_middleware does (guest tokens in guest mode, the session cache, then the auth backend). The query form exists because a browser EventSource cannot set headers."
             },
             "authorization": {
@@ -625,7 +625,7 @@ mod tests {
 
     #[test]
     fn contract_version_is_bumped() {
-        assert_eq!(build(&standard(), None)["contract_version"], "2026-12-12");
+        assert_eq!(build(&standard(), None)["contract_version"], "2026-12-16");
     }
 
     /// The per-execution stream (noetl/gui#15) is advertised in standard mode, with its auth,
