@@ -285,7 +285,7 @@ impl Surfaces {
                     "x-session-token: <session_token>",
                     "cookie: session_token"
                 ],
-                "precedence": "In the order listed: the first non-empty one wins (an empty ?session_token= is ignored).",
+                "precedence": "Checked in the order listed. A ?session_token= that is absent, empty or whitespace-only is ignored and the headers are checked instead; any other ?session_token= is used. Among the headers, the first source that is present is used, and the later ones are not consulted: Authorization when its value starts with \"Bearer \" (the text after that prefix), else X-Session-Token when present, else the session_token cookie. If that chosen header or cookie is empty or whitespace-only, the request is rejected with 401; it does not fall through to the next source.",
                 "note": "Resolved exactly as auth_middleware does (guest tokens in guest mode, the session cache, then the auth backend). The query form exists because a browser EventSource cannot set headers."
             },
             "authorization": {
